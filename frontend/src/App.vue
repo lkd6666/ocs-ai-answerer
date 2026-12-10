@@ -1,262 +1,199 @@
 <template>
-  <el-container class="app-container">
-    <el-header class="app-header">
-      <div class="header-content">
-        <div class="logo">
-          <el-icon :size="28"><Setting /></el-icon>
-          <span class="title">OCS AI Answerer</span>
+  <div v-if="checking" class="startup" role="status">正在连接题库服务…</div>
+  <AuthDialog v-else-if="!signedIn" :status="authStatus" :dark="activeTheme === 'dark'"
+    @authenticated="signIn" @toggle-theme="setTheme(activeTheme === 'dark' ? 'light' : 'dark')" />
+  <div v-else class="workspace">
+    <aside class="sidebar">
+      <RouterLink class="brand" to="/config">
+        <span class="brand-mark"><el-icon><Connection /></el-icon></span>
+        <span><strong>OCS</strong><small>题库工作台</small></span>
+      </RouterLink>
+
+      <nav class="navigation" aria-label="工作台">
+        <RouterLink v-for="item in primary" :key="item.path" :to="item.path" class="nav-item">
+          <el-icon><component :is="item.icon" /></el-icon>{{ item.label }}
+        </RouterLink>
+        <div class="nav-divider"></div>
+        <RouterLink v-for="item in secondary" :key="item.path" :to="item.path" class="nav-item">
+          <el-icon><component :is="item.icon" /></el-icon>{{ item.label }}
+        </RouterLink>
+      </nav>
+
+      <a class="upstream-link" href="https://docs.ocsjs.com/docs/other/api" target="_blank" rel="noreferrer">
+        <el-icon><Link /></el-icon> OCS 开发文档 <span>↗</span>
+      </a>
+    </aside>
+
+    <div class="workspace-main">
+      <header class="topbar">
+        <div class="breadcrumb"><span>工作台</span><span aria-hidden="true">/</span><strong>{{ route.meta.title }}</strong></div>
+        <div class="top-actions">
+          <span :class="['service-badge', { 'is-offline': !online }]"><i></i>{{ online ? '服务在线' : '服务离线' }}</span>
+          <el-dropdown trigger="click" @command="setTheme">
+            <button class="icon-button" aria-label="切换配色"><el-icon><component :is="themeIcon" /></el-icon></button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="auto">跟随系统</el-dropdown-item>
+                <el-dropdown-item command="light">浅色</el-dropdown-item>
+                <el-dropdown-item command="dark">深色</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+          <button class="icon-button" title="退出登录" aria-label="退出登录" @click="signOut">
+            <el-icon><SwitchButton /></el-icon>
+          </button>
         </div>
-        <el-menu
-          :default-active="activeRoute"
-          mode="horizontal"
-          :ellipsis="false"
-          @select="handleMenuSelect"
-          class="header-menu"
-        >
-          <el-menu-item index="/config">
-            <el-icon><Setting /></el-icon>
-            <span>配置管理</span>
-          </el-menu-item>
-          <el-menu-item index="/models">
-            <el-icon><Grid /></el-icon>
-            <span>模型管理</span>
-          </el-menu-item>
-          <el-menu-item index="/viewer">
-            <el-icon><DataAnalysis /></el-icon>
-            <span>数据可视化</span>
-          </el-menu-item>
-          <el-menu-item index="/docs">
-            <el-icon><Document /></el-icon>
-            <span>API文档</span>
-          </el-menu-item>
-        </el-menu>
-        <div class="header-right">
-          <div class="theme-switch">
-            <el-dropdown @command="handleThemeChange">
-              <el-button :icon="themeIcon" circle />
-              <template #dropdown>
-                <el-dropdown-menu>
-                  <el-dropdown-item command="auto">
-                    <el-icon><Monitor /></el-icon>
-                    <span>跟随系统</span>
-                    <el-icon v-if="themeMode === 'auto'" style="margin-left: 8px;"><Check /></el-icon>
-                  </el-dropdown-item>
-                  <el-dropdown-item command="light">
-                    <el-icon><Sunny /></el-icon>
-                    <span>浅色模式</span>
-                    <el-icon v-if="themeMode === 'light'" style="margin-left: 8px;"><Check /></el-icon>
-                  </el-dropdown-item>
-                  <el-dropdown-item command="dark">
-                    <el-icon><Moon /></el-icon>
-                    <span>深色模式</span>
-                    <el-icon v-if="themeMode === 'dark'" style="margin-left: 8px;"><Check /></el-icon>
-                  </el-dropdown-item>
-                </el-dropdown-menu>
-              </template>
-            </el-dropdown>
-          </div>
-        <div class="status">
-          <el-tag :type="serviceStatus ? 'success' : 'danger'" effect="dark">
-              {{ serviceStatus ? '运行中' : '离线' }}
-          </el-tag>
-        </div>
-      </div>
-      </div>
-    </el-header>
-    
-    <el-main class="app-main">
-      <router-view v-slot="{ Component }">
-        <transition name="fade" mode="out-in">
-          <component :is="Component" />
-        </transition>
-      </router-view>
-    </el-main>
-    
-    <el-footer class="app-footer">
-      <span>© 2025 OCS AI Answerer v2.3 | Powered by Vue3 + Element Plus</span>
-    </el-footer>
-  </el-container>
+      </header>
+
+      <main class="main-content">
+        <RouterLink v-if="route.query.setup && route.path !== '/setup'" class="guide-link" to="/setup">← 返回配置引导</RouterLink>
+        <RouterView v-slot="{ Component }">
+          <Transition name="workspace-page" mode="out-in">
+            <component :is="Component" />
+          </Transition>
+        </RouterView>
+      </main>
+    </div>
+  </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { useRouter, useRoute } from 'vue-router'
-import { Sunny, Moon, Monitor, Check } from '@element-plus/icons-vue'
-import axios from 'axios'
-import { 
-  getThemeMode, 
-  saveThemeMode, 
-  getActualTheme, 
-  applyTheme, 
-  watchSystemTheme 
-} from './utils/theme'
+import { computed, onMounted, onUnmounted, provide, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { Connection, Grid, Link, Histogram, Document, Setting, Monitor, Sunny, Moon, Odometer, Guide } from '@element-plus/icons-vue'
+import AuthDialog from './components/AuthDialog.vue'
+import api from './utils/axios'
+import { clearApiKey, getApiKey, saveApiKey } from './utils/auth'
+import { getThemeMode, saveThemeMode, getActualTheme, applyTheme, watchSystemTheme } from './utils/theme'
 
-const router = useRouter()
+const primary = [
+  { path: '/config', label: '服务概览', icon: Odometer },
+  { path: '/providers', label: '供应商管理', icon: Connection },
+  { path: '/models', label: '模型管理', icon: Grid },
+  { path: '/ocs', label: 'OCS 接入', icon: Link },
+  { path: '/viewer', label: '答题记录', icon: Histogram },
+]
+const secondary = [
+  { path: '/setup', label: '配置引导', icon: Guide },
+  { path: '/settings', label: '服务设置', icon: Setting },
+  { path: '/docs', label: '接口文档', icon: Document },
+]
 const route = useRoute()
-const serviceStatus = ref(false)
-const themeMode = ref('auto')
-const actualTheme = ref('light')
-let statusCheckInterval = null
-let unwatchSystemTheme = null
+const router = useRouter()
+const checking = ref(true)
+const signedIn = ref(false)
+const online = ref(false)
+const authStatus = ref(null)
+const theme = ref(getThemeMode())
+const activeTheme = ref(getActualTheme(theme.value))
+provide('workspaceTheme', activeTheme)
+const themeIcon = computed(() => ({ auto: Monitor, light: Sunny, dark: Moon })[theme.value] || Monitor)
+let healthInterval
+let stopWatchingTheme
 
-const activeRoute = computed(() => route.path)
-
-const themeIcon = computed(() => {
-  if (themeMode.value === 'auto') {
-    return Monitor
-  } else if (themeMode.value === 'light') {
-    return Sunny
-  } else {
-    return Moon
-  }
-})
-
-const handleMenuSelect = (index) => {
-  router.push(index)
-}
-
-const handleThemeChange = (mode) => {
-  themeMode.value = mode
+function setTheme(mode) {
+  theme.value = mode
   saveThemeMode(mode)
-  updateTheme()
+  syncTheme()
 }
 
-const updateTheme = () => {
-  const theme = getActualTheme(themeMode.value)
-  actualTheme.value = theme
-  applyTheme(theme)
+function syncTheme() {
+  activeTheme.value = getActualTheme(theme.value)
+  applyTheme(activeTheme.value)
 }
 
-const checkServiceStatus = async () => {
+async function refreshStatus() {
   try {
-    const response = await axios.head(`/?t=${Date.now()}`, { timeout: 5000 })
-    serviceStatus.value = response.status === 200
-  } catch (error) {
-    serviceStatus.value = false
+    const { data } = await api.get('/api/auth/status', { timeout: 4000 })
+    authStatus.value = data
+    online.value = true
+  } catch {
+    online.value = false
   }
 }
 
-onMounted(() => {
-  // 初始化主题
-  themeMode.value = getThemeMode()
-  updateTheme()
-  
-  // 监听系统主题变化（仅在auto模式下生效）
-  unwatchSystemTheme = watchSystemTheme(() => {
-    if (themeMode.value === 'auto') {
-      updateTheme()
+async function openInitialGuide() {
+  if (route.path !== '/config') return
+  try {
+    const { data } = await api.get('/api/health', { timeout: 4000 })
+    if (signedIn.value && route.path === '/config' && data.configured_provider_count === 0) {
+      await router.replace('/setup')
     }
-  })
-  
-  // 检查服务状态
-  checkServiceStatus()
-  statusCheckInterval = setInterval(checkServiceStatus, 30000)
+  } catch {
+    // 服务概览仍可展示连接错误。
+  }
+}
+
+function signIn(token) {
+  saveApiKey(token)
+  signedIn.value = true
+  refreshStatus()
+  openInitialGuide()
+}
+
+function signOut() {
+  clearApiKey()
+  signedIn.value = false
+  refreshStatus()
+}
+
+onMounted(async () => {
+  syncTheme()
+  stopWatchingTheme = watchSystemTheme(syncTheme)
+  window.addEventListener('auth-required', signOut)
+  await Promise.all([refreshStatus(), router.isReady()])
+  if (getApiKey() && online.value) {
+    try {
+      await api.post('/api/auth/verify', {}, { skipAuthRedirect: true, timeout: 4000 })
+      signedIn.value = true
+      await openInitialGuide()
+    } catch (error) {
+      if ([401, 403].includes(error.response?.status)) clearApiKey()
+    }
+  }
+  checking.value = false
+  healthInterval = window.setInterval(refreshStatus, 30000)
 })
 
 onUnmounted(() => {
-  if (statusCheckInterval) {
-    clearInterval(statusCheckInterval)
-  }
-  if (unwatchSystemTheme) {
-    unwatchSystemTheme()
-  }
+  window.removeEventListener('auth-required', signOut)
+  window.clearInterval(healthInterval)
+  stopWatchingTheme?.()
 })
 </script>
 
 <style scoped>
-.app-container {
-  min-height: 100vh;
-  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-  transition: background 0.3s ease;
-}
-
-.dark .app-container {
-  background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
-}
-
-.app-header {
-  background: white;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
-  padding: 0;
-  height: 60px;
-  line-height: 60px;
-  transition: background 0.3s ease, box-shadow 0.3s ease;
-}
-
-.dark .app-header {
-  background: #1a1a1a;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
-}
-
-.header-content {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  height: 100%;
-  padding: 0 20px;
-}
-
-.logo {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-size: 20px;
-  font-weight: bold;
-  color: #667eea;
-  transition: color 0.3s ease;
-}
-
-.dark .logo {
-  color: #8b9cff;
-}
-
-.header-menu {
-  flex: 1;
-  border: none;
-  margin: 0 40px;
-}
-
-.header-right {
-  display: flex;
-  align-items: center;
-  gap: 15px;
-}
-
-.theme-switch {
-  display: flex;
-  align-items: center;
-}
-
-.status {
-  min-width: 100px;
-  text-align: right;
-}
-
-.app-main {
-  padding: 20px;
-  overflow-y: auto;
-}
-
-.app-footer {
-  background: rgba(255, 255, 255, 0.1);
-  color: white;
-  text-align: center;
-  height: 40px;
-  line-height: 40px;
-  transition: background 0.3s ease;
-}
-
-.dark .app-footer {
-  background: rgba(0, 0, 0, 0.3);
-}
-
-.fade-enter-active,
-.fade-leave-active {
-  transition: opacity 0.3s ease;
-}
-
-.fade-enter-from,
-.fade-leave-to {
-  opacity: 0;
+.workspace { min-height: 100vh; display: grid; grid-template-columns: 228px minmax(0, 1fr); }
+.sidebar { position: sticky; inset-block-start: 0; height: 100dvh; display: flex; flex-direction: column; background: var(--surface); border-right: 1px solid var(--line); padding: 26px 16px 18px; }
+.brand { display: flex; gap: 12px; align-items: center; padding: 0 8px; margin-bottom: 41px; color: var(--ink); }
+.brand strong, .brand small { display: block; }
+.brand strong { font: 700 19px/1.18 'DM Sans', sans-serif; letter-spacing: -.03em; }
+.brand small { margin-top: 2px; font-size: 12px; color: var(--muted); }
+.navigation { display: grid; gap: 4px; }
+.nav-item { display: flex; align-items: center; gap: 11px; padding: 11px 12px; border-radius: var(--radius-control); font-size: 14px; color: var(--muted); font-weight: 560; white-space: nowrap; }
+.nav-item .el-icon { font-size: 17px; }
+.nav-item:hover, .nav-item.router-link-active { background: var(--wash); color: var(--accent); }
+.nav-item.router-link-active { font-weight: 700; }
+.nav-divider { height: 1px; margin: 12px 7px; background: var(--line); }
+.upstream-link { margin-top: auto; display: flex; align-items: center; gap: 8px; padding: 9px 8px; font-size: 12px; color: var(--muted); }
+.upstream-link:hover { color: var(--accent); }
+.upstream-link span { margin-left: auto; }
+.topbar { min-height: 65px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px clamp(16px, 4vw, 46px); background: var(--surface); border-bottom: 1px solid var(--line); }
+.breadcrumb, .top-actions { display: flex; gap: 12px; align-items: center; }
+.breadcrumb { font-size: 13px; color: var(--muted); }
+.breadcrumb strong { color: var(--ink); }
+.main-content { padding: 34px clamp(16px, 4vw, 46px) 50px; max-width: 1450px; margin: 0 auto; }
+.guide-link { display: inline-block; margin-bottom: 14px; font-size: 13px; }
+.startup { min-height: 100dvh; display: grid; place-items: center; color: var(--muted); }
+@media (max-width: 780px) {
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { position: static; height: auto; padding: 12px 16px; gap: 10px; border-right: 0; border-bottom: 1px solid var(--line); }
+  .brand { padding: 0; margin: 0; }
+  .brand strong, .brand small { display: inline; margin-right: 7px; }
+  .navigation { display: flex; overflow-x: auto; }
+  .nav-item { padding: 7px 9px; font-size: 13px; gap: 5px; }
+  .nav-divider, .upstream-link { display: none; }
+  .topbar { min-height: 52px; }
+  .main-content { padding-top: 22px; }
 }
 </style>

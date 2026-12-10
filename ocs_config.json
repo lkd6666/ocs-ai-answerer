@@ -1,25 +1,34 @@
-{
-  "name": "AI智能答题",
-  "url": "http://localhost:5000/api/answer",
-  "method": "post",
-  "type": "fetch",
-  "contentType": "json",
-  "homepage": "https://github.com/lkd6666/ocs-ai-answerer",
-  "headers": {
-    "Content-Type": "application/json"
-  },
-  "data": {
-    "question": "${title}",
-    "options": {
-      "handler": "return (env)=>env.options?.split('\\n')"
+[
+  {
+    "name": "OCS AI 题库",
+    "url": "http://localhost:5000/api/answer",
+    "method": "post",
+    "type": "GM_xmlhttpRequest",
+    "responseType": "json",
+    "headers": {
+      "Content-Type": "application/json",
+      "X-API-Key": "YOUR_ANSWER_TOKEN"
     },
-    "type": {
-      "handler": "return (env)=> env.type === 'single' ? 0 : env.type === 'multiple' ? 1 : env.type === 'completion' ? 3 : env.type === 'judgement' ? 4 : 0"
+    "data": {
+      "question": {
+        "handler": "return (env) => env.title || ''"
+      },
+      "options": {
+        "handler": "return (env) => env.options || ''"
+      },
+      "type": {
+        "handler": "return (env) => env.type || 'single'"
+      },
+      "images": {
+        "handler": "return (env) => Array.isArray(env.images) ? env.images : []"
+      },
+      "suggestion_title": {
+        "handler": "return (env) => env.suggestion_title || ''"
+      },
+      "suggestion_options": {
+        "handler": "return (env) => env.suggestion_options || ''"
+      }
     },
-    "images": {
-      "handler": "return (env)=> { const imgPattern = /https?:\\/\\/[^\\s]+\\.(?:jpg|jpeg|png|gif|bmp|webp)/gi; return env.title?.match(imgPattern) || []; }"
-    }
-  },
-  "handler": "return (res)=>res.success && res.ocs_format ? res.ocs_format : []"
-}
-
+    "handler": "return (res) => res.success && Array.isArray(res.ocs_format) ? res.ocs_format : []"
+  }
+]

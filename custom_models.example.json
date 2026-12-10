@@ -1,0 +1,58 @@
+{
+  "providers": {
+    "deepseek": {
+      "name": "DeepSeek",
+      "provider": "openai",
+      "api_key": "",
+      "base_url": "https://api.deepseek.com",
+      "api_protocol": "chat_completions",
+      "auth_required": true,
+      "enabled": true
+    }
+  },
+  "models": {
+    "deepseek_flash": {
+      "name": "DeepSeek Flash",
+      "provider_id": "deepseek",
+      "model_name": "deepseek-flash",
+      "is_multimodal": true,
+      "supports_reasoning": true,
+      "reasoning_param_name": "reasoning_effort",
+      "reasoning_param_value": "high",
+      "enabled": false
+    }
+  },
+  "question_type_models": {
+    "single": {
+      "models": [
+        "deepseek_flash"
+      ],
+      "enable_reasoning": false
+    },
+    "multiple": {
+      "models": [
+        "deepseek_flash"
+      ],
+      "enable_reasoning": true
+    },
+    "judgement": {
+      "models": [
+        "deepseek_flash"
+      ],
+      "enable_reasoning": false
+    },
+    "completion": {
+      "models": [
+        "deepseek_flash"
+      ],
+      "enable_reasoning": false
+    },
+    "image": {
+      "models": [
+        "deepseek_flash"
+      ],
+      "enable_reasoning": false
+    }
+  },
+  "version": "2.0"
+}

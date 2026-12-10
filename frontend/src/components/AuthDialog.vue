@@ -1,161 +1,136 @@
 <template>
-  <el-dialog
-    v-model="visible"
-    width="600px"
-    :close-on-click-modal="closable"
-    :close-on-press-escape="closable"
-    :show-close="closable"
-  >
-    <template #header>
-      <div class="dialog-title">
-        <el-icon><Lock /></el-icon>
-        <span>访问密钥验证</span>
+  <div class="auth-layout">
+    <header class="auth-header">
+      <div class="auth-brand">
+        <span class="brand-mark"><el-icon><Connection /></el-icon></span>
+        <span><strong>OCS</strong> 题库工作台</span>
       </div>
-    </template>
-    <el-form :model="form" label-width="80px">
-      <el-alert
-        title="需要访问密钥"
-        type="warning"
-        description="请输入服务器生成的访问密钥以继续使用。密钥已在服务器启动时显示在控制台。"
-        :closable="false"
-        style="margin-bottom: 20px"
-      />
-      
-      <el-form-item label="访问密钥">
-        <el-input
-          v-model="form.apiKey"
-          type="password"
-          placeholder="请输入64位访问密钥"
-          show-password
-          @keyup.enter="submitKey"
-        />
-      </el-form-item>
-      
-      <el-form-item v-if="errorMessage">
-        <el-alert
-          :title="errorMessage"
-          type="error"
-          :closable="false"
-        />
-      </el-form-item>
-    </el-form>
-    
-    <template #footer>
-      <div style="display: flex; justify-content: space-between; align-items: center; width: 100%;">
-        <!-- 导航链接（始终显示） -->
-        <div style="flex: 1; text-align: left;">
-          <el-text type="info" size="small" style="display: block; margin-bottom: 8px;">
-            {{ closable ? '提示：您可以先访问其他页面' : '提示：配置页面需要密钥，其他页面可直接访问' }}
-          </el-text>
-          <el-link type="primary" href="/" style="margin-right: 15px;">
-            <el-icon><House /></el-icon>
-            首页
-          </el-link>
-          <el-link type="primary" href="/viewer" style="margin-right: 15px;">
-            <el-icon><DataAnalysis /></el-icon>
-            数据可视化
-          </el-link>
-          <el-link type="primary" href="/api">
-            <el-icon><Document /></el-icon>
-            API文档
-          </el-link>
-        </div>
-        
-        <!-- 验证按钮 -->
-        <el-button type="primary" @click="submitKey" :loading="loading" style="margin-left: 20px;">
-          验证并继续
-        </el-button>
-      </div>
-    </template>
-  </el-dialog>
+      <button class="icon-button theme-toggle" type="button" :aria-label="themeLabel" :title="themeLabel" @click="emit('toggle-theme')">
+        <el-icon><component :is="dark ? Sunny : Moon" /></el-icon>
+      </button>
+    </header>
+
+    <main class="auth-main">
+      <section class="auth-card" aria-labelledby="auth-title">
+        <h1 id="auth-title">{{ creating ? '设置管理密码' : '登录工作台' }}</h1>
+
+        <p v-if="status?.setup_required && !status.setup_available" class="setup-note">首次设置请在服务所在电脑打开工作台。</p>
+
+        <el-form label-position="top" @submit.prevent="submit">
+          <el-form-item label="密码">
+            <el-input
+              v-model="password"
+              type="password"
+              show-password
+              autofocus
+              size="large"
+              :disabled="busy"
+              :placeholder="creating ? '至少 8 个字符' : '输入管理密码'"
+              :autocomplete="creating ? 'new-password' : 'current-password'"
+              :aria-describedby="error ? 'password-error' : creating ? 'password-hint' : undefined"
+              :aria-invalid="Boolean(error)"
+              @input="error = ''"
+            />
+          </el-form-item>
+          <p v-if="error" id="password-error" class="field-message field-error" role="alert">{{ error }}</p>
+          <p v-else-if="creating" id="password-hint" class="field-message">支持中文、字母、数字和符号。</p>
+          <el-button native-type="submit" type="primary" size="large" :loading="busy" class="auth-submit">
+            {{ creating ? '保存并进入' : '登录' }}
+          </el-button>
+        </el-form>
+
+        <button v-if="status?.admin_configured && status.setup_required && status.setup_available"
+          class="text-button auth-mode" :disabled="busy" @click="toggleMode">
+          {{ creating ? '使用已有密码' : '设置新密码' }}
+        </button>
+      </section>
+    </main>
+  </div>
 </template>
 
 <script setup>
-import { ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
-import { DataAnalysis, Document, House, Lock } from '@element-plus/icons-vue'
-import axios from 'axios'
-import { saveApiKey } from '../utils/auth'
+import { computed, ref } from 'vue'
+import { Moon, Sunny } from '@element-plus/icons-vue'
+import api, { errorMessage } from '../utils/axios'
 
-const props = defineProps({
-  modelValue: Boolean,
-  closable: {
-    type: Boolean,
-    default: false  // 默认不可关闭（强制认证）
-  }
-})
+const props = defineProps({ status: Object, dark: Boolean })
+const emit = defineEmits(['authenticated', 'toggle-theme'])
+const useExisting = ref(false)
+const password = ref('')
+const busy = ref(false)
+const error = ref('')
+const creating = computed(() => props.status?.setup_required && props.status.setup_available && !useExisting.value)
+const themeLabel = computed(() => props.dark ? '切换浅色模式' : '切换深色模式')
 
-const emit = defineEmits(['update:modelValue', 'success'])
-
-const visible = ref(props.modelValue)
-const form = ref({
-  apiKey: ''
-})
-const loading = ref(false)
-const errorMessage = ref('')
-
-const submitKey = async () => {
-  if (!form.value.apiKey) {
-    errorMessage.value = '请输入访问密钥'
-    return
-  }
-  
-  loading.value = true
-  errorMessage.value = ''
-  
-  try {
-    // 验证密钥
-    const response = await axios.post('/api/auth/verify', {
-      api_key: form.value.apiKey
-    })
-    
-    if (response.data.valid) {
-      // 保存密钥
-      saveApiKey(form.value.apiKey)
-      
-      // 通知父组件
-      emit('success', form.value.apiKey)
-      emit('update:modelValue', false)
-      
-      ElMessage.success('验证成功')
-    } else {
-      errorMessage.value = response.data.error || '密钥无效'
-    }
-  } catch (error) {
-    console.error('验证失败:', error)
-    if (error.response?.status === 429) {
-      errorMessage.value = '错误次数过多，请稍后重试'
-    } else {
-      errorMessage.value = error.response?.data?.error || '验证失败，请检查密钥是否正确'
-    }
-  } finally {
-    loading.value = false
-  }
+function toggleMode() {
+  useExisting.value = !useExisting.value
+  password.value = ''
+  error.value = ''
 }
 
-// 监听props变化
-watch(() => props.modelValue, (newVal) => {
-  visible.value = newVal
-})
+async function submit() {
+  if (busy.value) return
+  error.value = ''
+  if (!password.value) {
+    error.value = '请输入管理密码'
+    return
+  }
+  if (creating.value && [...password.value].length < 8) {
+    error.value = '请输入至少 8 个字符'
+    return
+  }
+
+  busy.value = true
+  try {
+    if (creating.value) {
+      await api.post('/api/auth/setup', { token: password.value }, { skipAuthRedirect: true })
+    } else {
+      await api.post('/api/auth/verify', { api_key: password.value }, { skipAuthRedirect: true })
+    }
+    emit('authenticated', password.value)
+  } catch (failure) {
+    error.value = errorMessage(failure, '无法连接题库服务，请稍后重试')
+  } finally {
+    busy.value = false
+  }
+}
 </script>
 
 <style scoped>
-:deep(.el-dialog__header) {
-  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-  color: white;
-  padding: 20px;
+.auth-layout {
+  min-height: 100dvh;
+  display: grid;
+  grid-template-rows: auto 1fr;
+  background: radial-gradient(ellipse 580px 450px at 50% 50%, var(--auth-glow), transparent), var(--canvas);
 }
-
-:deep(.el-dialog__title) {
-  color: white;
-  font-size: 18px;
-}
-
-.dialog-title {
-  display: inline-flex;
+.auth-header {
+  display: flex;
   align-items: center;
-  gap: 8px;
-  color: white;
-  font-size: 18px;
+  justify-content: space-between;
+  padding: 22px clamp(20px, 4vw, 60px);
 }
+.auth-brand { display: flex; gap: 11px; align-items: center; color: var(--muted); font-weight: 500; }
+.auth-brand strong { color: var(--ink); font-size: 17px; margin-right: 4px; }
+.auth-brand .brand-mark { width: 37px; height: 37px; font-size: 20px; }
+.theme-toggle { width: 36px; height: 36px; }
+.auth-main { display: grid; place-items: center; padding: 16px 20px 90px; }
+.auth-card {
+  width: min(100%, 420px);
+  padding: clamp(24px, 5vw, 38px);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-dialog);
+  box-shadow: 0 18px 54px var(--auth-shadow);
+}
+h1 { margin: 0 0 25px; font-size: clamp(24px, 5vw, 29px); line-height: 1.25; letter-spacing: -.04em; }
+.setup-note { margin: -12px 0 16px; color: var(--muted); }
+.auth-card :deep(.el-form-item) { margin-bottom: 0; }
+.auth-card :deep(.el-form-item__label) { color: var(--ink); font-weight: 650; margin-bottom: 6px; }
+.auth-card :deep(.el-input__wrapper) { background-color: var(--field-surface); }
+.auth-card :deep(.el-input__inner) { font-size: 15px; }
+.field-message { color: var(--muted); font-size: 13px; margin: 8px 0 0; }
+.field-error { color: var(--error-ink); }
+.auth-submit { width: 100%; margin-top: 20px; font-weight: 650; }
+.auth-mode { display: block; font-size: 13px; margin: 16px auto 0; }
+@media (max-width: 540px) { .auth-main { padding-bottom: 58px; } }
 </style>

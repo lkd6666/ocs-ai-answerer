@@ -30,7 +30,7 @@ export function getSystemTheme() {
  * 获取存储的主题模式
  */
 export function getThemeMode() {
-  return localStorage.getItem(THEME_KEY) || ThemeMode.AUTO
+  return localStorage.getItem(THEME_KEY) || ThemeMode.LIGHT
 }
 
 /**

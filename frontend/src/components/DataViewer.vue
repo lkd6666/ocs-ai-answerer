@@ -1,11 +1,8 @@
 <template>
   <div class="data-viewer">
-    <el-card class="header-card">
-      <div class="page-title">
-        <el-icon class="page-title__icon"><DataAnalysis /></el-icon>
-        <h1>答题记录可视化</h1>
-      </div>
-    </el-card>
+    <div class="page-intro">
+      <div><h1>答题记录</h1><p>查询题目、用量和模型响应情况。</p></div>
+    </div>
 
     <!-- 控制按钮 -->
     <el-card class="controls-card">
@@ -26,7 +23,7 @@
     </el-card>
 
     <!-- 筛选栏 -->
-    <el-card class="filter-card" v-if="allData.length > 0">
+    <el-card class="filter-card">
       <el-space wrap>
         <el-input
           v-model="searchText"
@@ -51,18 +48,21 @@
         <el-select v-model="dateFilter" placeholder="全部日期" style="width: 150px" @change="onDateFilterChange">
           <el-option label="全部日期" value="all" />
           <el-option label="今天" value="today" />
-          <el-option label="近7天" value="7" />
-          <el-option label="近30天" value="30" />
+          <el-option label="近7天" value="week" />
+          <el-option label="近30天" value="month" />
           <el-option label="指定日期" value="custom" />
         </el-select>
-        <el-date-picker
-          v-if="dateFilter === 'custom'"
-          v-model="customDate"
-          type="date"
-          placeholder="选择日期"
-          style="width: 180px"
-          @change="filterData"
-        />
+        <Transition name="workspace-page">
+          <el-date-picker
+            v-if="dateFilter === 'custom'"
+            v-model="customDate"
+            type="date"
+            value-format="YYYY-MM-DD"
+            placeholder="选择日期"
+            style="width: 180px"
+            @change="filterData"
+          />
+        </Transition>
       </el-space>
     </el-card>
 
@@ -90,22 +90,22 @@
       </el-col>
       <el-col :xs="12" :sm="8" :md="6">
         <el-card shadow="hover" class="stat-card stat-card-cost">
-          <el-statistic title="总费用" :value="stats.totalCost" :precision="4" prefix="¥" />
+          <el-statistic title="估算费用" :value="stats.totalCost" :precision="4" prefix="¥" />
         </el-card>
       </el-col>
       <el-col :xs="12" :sm="8" :md="6">
         <el-card shadow="hover" class="stat-card stat-card-tokens">
-          <el-statistic title="总Token数" :value="stats.totalTokens" />
+          <el-statistic title="总Token数" :value="stats.totalTokens ?? 0" :formatter="() => formatToken(stats.totalTokens)" />
         </el-card>
       </el-col>
       <el-col :xs="12" :sm="8" :md="6">
         <el-card shadow="hover" class="stat-card stat-card-input">
-          <el-statistic title="输入Token" :value="stats.inputTokens" />
+          <el-statistic title="输入Token" :value="stats.inputTokens ?? 0" :formatter="() => formatToken(stats.inputTokens)" />
         </el-card>
       </el-col>
       <el-col :xs="12" :sm="8" :md="6">
         <el-card shadow="hover" class="stat-card stat-card-output">
-          <el-statistic title="输出Token" :value="stats.outputTokens" />
+          <el-statistic title="输出Token" :value="stats.outputTokens ?? 0" :formatter="() => formatToken(stats.outputTokens)" />
         </el-card>
       </el-col>
     </el-row>
@@ -148,7 +148,8 @@
 
     <!-- 数据表格 -->
     <el-card class="table-card" v-if="stats.total > 0">
-      <el-table :data="paginatedData" stripe style="width: 100%" @row-click="showDetailDialog">
+      <el-table :data="paginatedData" :tooltip-options="{ popperClass: 'workspace-tooltip' }"
+        stripe style="width: 100%" @row-click="showDetailDialog">
         <el-table-column prop="时间戳" label="时间戳" width="160" />
         <el-table-column prop="题型" label="题型" width="100">
           <template #default="scope">
@@ -175,9 +176,9 @@
             <el-tag v-else type="info" size="small">否</el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="输入Token" label="输入Token" width="110" />
-        <el-table-column prop="输出Token" label="输出Token" width="110" />
-        <el-table-column prop="总Token" label="总Token" width="100" />
+        <el-table-column v-for="field in tokenColumns" :key="field" :prop="field" :label="field" width="110">
+          <template #default="{ row }">{{ formatToken(row[field]) }}</template>
+        </el-table-column>
         <el-table-column prop="费用(元)" label="费用(元)" width="120">
           <template #default="scope">
             <span style="color: #f56c6c; font-weight: bold;" v-if="parseFloat(scope.row['费用(元)'] || 0) > 0">
@@ -201,10 +202,10 @@
     </el-card>
 
     <!-- 空状态 -->
-    <el-empty v-if="allData.length === 0" description="请加载CSV文件开始查看数据" :image-size="200" />
+    <el-empty v-if="!loading && totalRecords === 0" description="没有符合条件的答题记录" :image-size="100" />
 
     <!-- 详情对话框 -->
-    <el-dialog v-model="detailDialogVisible" width="800px" top="5vh">
+    <el-dialog v-model="detailDialogVisible" width="700px" top="5vh" destroy-on-close>
       <template #header>
         <div class="dialog-title">
           <el-icon><Tickets /></el-icon>
@@ -266,7 +267,7 @@
         <div class="detail-item">
           <div class="detail-label">Token信息</div>
           <div class="detail-value">
-            输入: {{ currentDetail.输入Token }} / 输出: {{ currentDetail.输出Token }} / 总计: {{ currentDetail.总Token }}
+            输入 {{ formatToken(currentDetail.输入Token) }} / 输出 {{ formatToken(currentDetail.输出Token) }} / 总计 {{ formatToken(currentDetail.总Token) }}
           </div>
         </div>
         <div class="detail-item">
@@ -283,17 +284,14 @@
     </el-dialog>
     
     <!-- 认证对话框（可选认证，可以关闭） -->
-    <AuthDialog v-model="showAuthDialog" :closable="true" @success="onAuthSuccess" />
   </div>
 </template>
 
 <script setup>
-import { ref, reactive, onMounted, onUnmounted, nextTick, computed } from 'vue'
+import { ref, reactive, inject, watch, onMounted, onUnmounted, nextTick, computed } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { DataAnalysis, Delete, Download, Refresh, Search, Tickets } from '@element-plus/icons-vue'
+import { Delete, Download, Refresh, Search, Tickets } from '@element-plus/icons-vue'
 import axiosInstance from '../utils/axios'
-import { hasApiKey } from '../utils/auth'
-import AuthDialog from './AuthDialog.vue'
 import { Chart, registerables } from 'chart.js'
 
 Chart.register(...registerables)
@@ -302,7 +300,7 @@ Chart.register(...registerables)
 const axios = axiosInstance
 
 const loading = ref(false)
-const showAuthDialog = ref(false)
+const workspaceTheme = inject('workspaceTheme')
 const typeChartCanvas = ref(null)
 const timeChartCanvas = ref(null)
 const reasoningChartCanvas = ref(null)
@@ -313,8 +311,6 @@ let timeChart = null
 let reasoningChart = null
 let dailyChart = null
 
-const allData = ref([])  // 不再使用，保留用于兼容性
-const filteredData = ref([])  // 不再使用，保留用于兼容性
 const tableData = ref([])  // 当前页表格数据
 const currentPage = ref(1)
 const pageSize = ref(20)
@@ -338,6 +334,8 @@ const customDate = ref(null)
 // 详情对话框
 const detailDialogVisible = ref(false)
 const currentDetail = ref(null)
+const tokenColumns = ['输入Token', '输出Token', '总Token']
+const formatToken = value => value == null || value === '' ? '未提供' : value
 
 const stats = reactive({
   total: 0,
@@ -345,123 +343,10 @@ const stats = reactive({
   reasoningCount: 0,
   totalTime: 0,
   totalCost: 0,
-  totalTokens: 0,
-  inputTokens: 0,
-  outputTokens: 0
+  totalTokens: null,
+  inputTokens: null,
+  outputTokens: null
 })
-
-// 解析CSV（支持多行字段和引号内的逗号）
-const parseCSV = (text) => {
-  // 先读取表头
-  const firstLineEnd = text.indexOf('\n')
-  if (firstLineEnd === -1) {
-    return []
-  }
-  
-  const headerLine = text.substring(0, firstLineEnd)
-  const headers = parseCSVLine(headerLine).map(h => h.trim())
-  
-  if (headers.length === 0) {
-    return []
-  }
-  
-  const csvData = []
-  
-  // 解析数据行（需要考虑引号内的换行符）
-  let rest = text.substring(firstLineEnd + 1)
-  let currentLine = ''
-  let inQuotes = false
-  
-  for (let i = 0; i < rest.length; i++) {
-    const char = rest[i]
-    const nextChar = rest[i + 1]
-    
-    if (char === '"') {
-      if (inQuotes && nextChar === '"') {
-        // 转义的引号
-        currentLine += '"'
-        i++
-      } else {
-        // 切换引号状态
-        inQuotes = !inQuotes
-        currentLine += char
-      }
-    } else if (char === '\n' && !inQuotes) {
-      // 真正的行结束（不在引号内）
-      if (currentLine.trim()) {
-        const values = parseCSVLine(currentLine)
-        if (values.length > 0) {
-          const row = {}
-          headers.forEach((header, index) => {
-            row[header] = (values[index] || '').trim()
-          })
-          csvData.push(row)
-        }
-      }
-      currentLine = ''
-    } else {
-      currentLine += char
-    }
-  }
-  
-  // 处理最后一行（如果文件末尾没有换行符）
-  if (currentLine.trim()) {
-    const values = parseCSVLine(currentLine)
-    if (values.length > 0) {
-      const row = {}
-      headers.forEach((header, index) => {
-        row[header] = (values[index] || '').trim()
-      })
-      csvData.push(row)
-    }
-  }
-
-  if (csvData.length === 0) {
-    return []
-  }
-
-  // 按时间戳降序排列（最新的在前面）
-  csvData.sort((a, b) => {
-    const dateA = new Date(a['时间戳'] || '')
-    const dateB = new Date(b['时间戳'] || '')
-    return dateB - dateA  // 降序
-  })
-
-  return csvData
-}
-
-// 解析CSV行（处理引号内的逗号和换行符）
-const parseCSVLine = (line) => {
-  const result = []
-  let current = ''
-  let inQuotes = false
-  
-  // 处理转义的引号（双引号转义）
-  for (let i = 0; i < line.length; i++) {
-    const char = line[i]
-    const nextChar = line[i + 1]
-    
-    if (char === '"') {
-      if (inQuotes && nextChar === '"') {
-        // 转义的引号（双引号）
-        current += '"'
-        i++ // 跳过下一个引号
-      } else {
-        // 开始或结束引号
-        inQuotes = !inQuotes
-      }
-    } else if (char === ',' && !inQuotes) {
-      // 字段分隔符（不在引号内）
-      result.push(current)
-      current = ''
-    } else {
-      current += char
-    }
-  }
-  // 添加最后一个字段
-  result.push(current)
-  return result
-}
 
 // 加载数据
 const loadData = async () => {
@@ -473,7 +358,6 @@ const loadData = async () => {
       loadPageData()
     ])
     
-    ElMessage.success(`数据加载成功`)
   } catch (error) {
     console.error('加载数据失败:', error)
     ElMessage.error('加载数据失败: ' + error.message)
@@ -514,9 +398,9 @@ const loadStatsData = async () => {
       stats.reasoningCount = response.data.reasoningCount || 0
       stats.totalTime = response.data.totalTime || 0
       stats.totalCost = response.data.totalCost || 0
-      stats.totalTokens = response.data.totalTokens || 0
-      stats.inputTokens = response.data.inputTokens || 0
-      stats.outputTokens = response.data.outputTokens || 0
+      stats.totalTokens = response.data.totalTokens ?? null
+      stats.inputTokens = response.data.inputTokens ?? null
+      stats.outputTokens = response.data.outputTokens ?? null
       
       // 更新图表数据
       chartData.value = {
@@ -590,21 +474,28 @@ const onDateFilterChange = () => {
   filterData()
 }
 
-// 更新统计信息（已废弃，使用后端统计API）
-const updateStats = () => {
-  // 不再需要，统计数据从后端获取
-}
-
 // 更新所有图表
 const updateCharts = () => {
-  updateTypeChart()
-  updateTimeChart()
-  updateReasoningChart()
-  updateDailyChart()
+  if (!stats.total) return
+  const styles = getComputedStyle(document.documentElement)
+  const color = name => styles.getPropertyValue(name).trim()
+  const palette = {
+    series: color('--chart-series').split(',').map(value => value.trim()),
+    primary: color('--chart-primary'),
+    secondary: color('--chart-secondary'),
+    area: color('--chart-area'),
+    text: color('--muted'),
+    grid: color('--line'),
+    surface: color('--surface'),
+  }
+  updateTypeChart(palette)
+  updateTimeChart(palette)
+  updateReasoningChart(palette)
+  updateDailyChart(palette)
 }
 
 // 题型分布图
-const updateTypeChart = () => {
+const updateTypeChart = (palette) => {
   if (!typeChartCanvas.value) return
   
   if (typeChart) {
@@ -620,10 +511,12 @@ const updateTypeChart = () => {
       labels: Object.keys(typeCounts),
       datasets: [{
         data: Object.values(typeCounts),
-        backgroundColor: ['#409EFF', '#67C23A', '#E6A23C', '#F56C6C', '#909399']
+        backgroundColor: palette.series,
+        borderColor: palette.surface
       }]
     },
     options: {
+      color: palette.text,
       responsive: true,
       maintainAspectRatio: false,
       plugins: {
@@ -636,7 +529,7 @@ const updateTypeChart = () => {
 }
 
 // 答题耗时分布图
-const updateTimeChart = () => {
+const updateTimeChart = (palette) => {
   if (!timeChartCanvas.value) return
   
   if (timeChart) {
@@ -653,10 +546,11 @@ const updateTimeChart = () => {
       datasets: [{
         label: '题目数量',
         data: Object.values(timeRanges),
-        backgroundColor: '#409EFF'
+        backgroundColor: palette.primary
       }]
     },
     options: {
+      color: palette.text,
       responsive: true,
       maintainAspectRatio: false,
       plugins: {
@@ -665,14 +559,15 @@ const updateTimeChart = () => {
         }
       },
       scales: {
-        y: { beginAtZero: true }
+        x: { grid: { color: palette.grid } },
+        y: { beginAtZero: true, grid: { color: palette.grid } }
       }
     }
   })
 }
 
 // 思考模式使用情况图
-const updateReasoningChart = () => {
+const updateReasoningChart = (palette) => {
   if (!reasoningChartCanvas.value) return
   
   if (reasoningChart) {
@@ -680,18 +575,21 @@ const updateReasoningChart = () => {
   }
   
   const reasoningCounts = chartData.value.reasoningCounts || {}
+  const labels = Object.keys(reasoningCounts)
   
   const ctx = reasoningChartCanvas.value.getContext('2d')
   reasoningChart = new Chart(ctx, {
     type: 'pie',
     data: {
-      labels: Object.keys(reasoningCounts),
+      labels,
       datasets: [{
         data: Object.values(reasoningCounts),
-        backgroundColor: ['#E6A23C', '#409EFF']
+        backgroundColor: labels.map(label => label === '思考模式' ? palette.series[0] : palette.secondary),
+        borderColor: palette.surface
       }]
     },
     options: {
+      color: palette.text,
       responsive: true,
       maintainAspectRatio: false,
       plugins: {
@@ -704,7 +602,7 @@ const updateReasoningChart = () => {
 }
 
 // 每日答题量图
-const updateDailyChart = () => {
+const updateDailyChart = (palette) => {
   if (!dailyChartCanvas.value) return
   
   if (dailyChart) {
@@ -722,13 +620,14 @@ const updateDailyChart = () => {
       datasets: [{
         label: '答题数量',
         data: sortedDates.map(date => dailyCounts[date]),
-        borderColor: '#409EFF',
-        backgroundColor: 'rgba(64, 158, 255, 0.1)',
+        borderColor: palette.primary,
+        backgroundColor: palette.area,
         tension: 0.4,
         fill: true
       }]
     },
     options: {
+      color: palette.text,
       responsive: true,
       maintainAspectRatio: false,
       plugins: {
@@ -737,7 +636,8 @@ const updateDailyChart = () => {
         }
       },
       scales: {
-        y: { beginAtZero: true }
+        x: { grid: { color: palette.grid } },
+        y: { beginAtZero: true, grid: { color: palette.grid } }
       }
     }
   })
@@ -841,17 +741,9 @@ const clearData = () => {
     return
   }
   
-  // 检查是否有密钥
-  if (!hasApiKey()) {
-    ElMessage.warning('此操作需要访问密钥，请先登录')
-    showAuthDialog.value = true
-    return
-  }
-  
-  const totalCount = stats.total
   ElMessageBox.confirm(
-    `确定要清空CSV文件吗？\n\n当前共有 ${totalCount} 条记录\n\n此操作将清空CSV文件中的所有数据（保留表头），此操作不可恢复！`,
-    '警告',
+    '此操作会清空所有答题记录，包括筛选范围之外的记录。',
+    '清空全部答题记录',
     {
       confirmButtonText: '确定',
       cancelButtonText: '取消',
@@ -874,25 +766,8 @@ const clearData = () => {
   }).catch(() => {})
 }
 
-// 认证成功处理
-const onAuthSuccess = (apiKey) => {
-  console.log('认证成功')
-  // 认证成功后不需要特殊操作，因为axios拦截器会自动添加密钥
-}
-
-// 监听全局认证事件（仅在需要认证的操作失败时触发）
-const handleAuthRequired = () => {
-  showAuthDialog.value = true
-}
-
-onMounted(() => {
-  // 直接加载数据，不检查密钥
-  // 查看数据不需要认证，只有清空数据等操作才需要
-  loadData()
-  
-  // 监听认证事件（当执行需要认证的操作时会触发）
-  window.addEventListener('auth-required', handleAuthRequired)
-})
+onMounted(loadData)
+watch(workspaceTheme, updateCharts, { flush: 'post' })
 
 onUnmounted(() => {
   if (typeChart) typeChart.destroy()
@@ -900,8 +775,6 @@ onUnmounted(() => {
   if (reasoningChart) reasoningChart.destroy()
   if (dailyChart) dailyChart.destroy()
   
-  // 移除事件监听
-  window.removeEventListener('auth-required', handleAuthRequired)
 })
 </script>
 
@@ -909,34 +782,6 @@ onUnmounted(() => {
 .data-viewer {
   max-width: 1400px;
   margin: 0 auto;
-}
-
-.header-card {
-  margin-bottom: 20px;
-}
-
-.header-card h1 {
-  margin: 0;
-  color: #409eff;
-}
-
-.page-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.page-title__icon {
-  color: #409eff;
-  font-size: 28px;
-}
-
-.dark .header-card h1 {
-  color: #79bbff;
-}
-
-.dark .page-title__icon {
-  color: #79bbff;
 }
 
 .controls-card,
@@ -957,46 +802,9 @@ onUnmounted(() => {
   transform: translateY(-2px);
 }
 
-.stat-card-total {
-  background: linear-gradient(135deg, #409EFF 0%, #66B1FF 100%);
-  color: white;
-}
-
-.stat-card-time {
-  background: linear-gradient(135deg, #409EFF 0%, #66B1FF 100%);
-  color: white;
-}
-
-.stat-card-reasoning {
-  background: linear-gradient(135deg, #67C23A 0%, #85CE61 100%);
-  color: white;
-}
-
-.stat-card-totaltime {
-  background: linear-gradient(135deg, #67C23A 0%, #85CE61 100%);
-  color: white;
-}
-
-.stat-card-cost {
-  background: linear-gradient(135deg, #F56C6C 0%, #F78989 100%);
-  color: white;
-}
-
-.stat-card-tokens {
-  background: linear-gradient(135deg, #909399 0%, #A6A9AD 100%);
-  color: white;
-}
-
-.stat-card-input {
-  background: linear-gradient(135deg, #E6A23C 0%, #EBB563 100%);
-  color: white;
-}
-
-.stat-card-output {
-  background: linear-gradient(135deg, #E6A23C 0%, #EBB563 100%);
-  color: white;
-}
-
+.stats-row > .el-col, .charts-row > .el-col { margin-bottom: 12px; }
+.stat-card { color: var(--ink); background: var(--surface); }
+.stat-card :deep(.el-statistic__content) { color: var(--accent); }
 .charts-row {
   margin-bottom: 20px;
 }
@@ -1004,7 +812,7 @@ onUnmounted(() => {
 .chart-card h3 {
   margin: 0;
   text-align: center;
-  color: #303133;
+  color: var(--ink);
 }
 
 .chart-container {
@@ -1018,22 +826,17 @@ onUnmounted(() => {
 
 :deep(.question-cell) {
   cursor: pointer;
-  color: #409eff;
+  color: var(--accent);
 }
 
 :deep(.question-cell:hover) {
   text-decoration: underline;
 }
 
-.detail-content {
-  max-height: 70vh;
-  overflow-y: auto;
-}
-
 .detail-item {
   margin-bottom: 20px;
   padding-bottom: 15px;
-  border-bottom: 1px solid #ebeef5;
+  border-bottom: 1px solid var(--line);
 }
 
 .detail-item:last-child {
@@ -1042,13 +845,13 @@ onUnmounted(() => {
 
 .detail-label {
   font-weight: 600;
-  color: #409eff;
+  color: var(--accent);
   margin-bottom: 8px;
   font-size: 14px;
 }
 
 .detail-value {
-  color: #303133;
+  color: var(--ink);
   line-height: 1.6;
   white-space: pre-wrap;
   word-wrap: break-word;

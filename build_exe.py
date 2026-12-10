@@ -1,156 +1,49 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-OCS AI Answerer - EXE打包脚本
-使用PyInstaller将项目打包成独立的exe文件
-"""
+"""构建带网页工作台的 Windows 便携版。"""
 
+from pathlib import Path
+import importlib.util
 import os
-import sys
 import shutil
 import subprocess
+import sys
+from tempfile import TemporaryDirectory
 
-def check_pyinstaller():
-    """检查PyInstaller是否已安装"""
-    try:
-        import PyInstaller
-        print("✅ PyInstaller 已安装")
-        return True
-    except ImportError:
-        print("❌ PyInstaller 未安装")
-        print("正在安装 PyInstaller...")
-        try:
-            subprocess.check_call([sys.executable, "-m", "pip", "install", "pyinstaller"])
-            print("✅ PyInstaller 安装成功")
-            return True
-        except Exception as e:
-            print(f"❌ 安装失败: {e}")
-            return False
 
-def create_spec_file():
-    """创建PyInstaller配置文件"""
-    spec_content = """# -*- mode: python ; coding: utf-8 -*-
+ROOT = Path(__file__).resolve().parent
+FRONTEND = ROOT / "frontend"
 
-block_cipher = None
-
-# 需要包含的数据文件
-added_files = [
-    ('env.template', '.'),
-    ('ocs_config.json', '.'),
-    ('ocs_answers_viewer.html', '.'),
-    ('chart.js.min.js', '.'),
-]
-
-a = Analysis(
-    ['ocs_ai_answerer_advanced.py'],
-    pathex=[],
-    binaries=[],
-    datas=added_files,
-    hiddenimports=[
-        'flask',
-        'flask_cors',
-        'openai',
-        'dotenv',
-        'httpx',
-        'requests',
-        'csv',
-        'datetime',
-    ],
-    hookspath=[],
-    hooksconfig={},
-    runtime_hooks=[],
-    excludes=[],
-    win_no_prefer_redirects=False,
-    win_private_assemblies=False,
-    cipher=block_cipher,
-    noarchive=False,
-)
-
-pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
-
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.zipfiles,
-    a.datas,
-    [],
-    name='OCS-AI-Answerer',
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    upx_exclude=[],
-    runtime_tmpdir=None,
-    console=True,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-    icon=None,
-)
-"""
-    
-    with open('OCS-AI-Answerer.spec', 'w', encoding='utf-8') as f:
-        f.write(spec_content)
-    print("✅ 已创建配置文件: OCS-AI-Answerer.spec")
-
-def build_exe():
-    """执行打包"""
-    print("\n" + "="*60)
-    print("开始打包 OCS AI Answerer...")
-    print("="*60 + "\n")
-    
-    try:
-        # 使用spec文件打包
-        cmd = [sys.executable, "-m", "PyInstaller", "--clean", "OCS-AI-Answerer.spec"]
-        subprocess.check_call(cmd)
-        
-        print("\n" + "="*60)
-        print("✅ 打包成功！")
-        print("="*60)
-        print("\n📦 可执行文件位置:")
-        print("   dist/OCS-AI-Answerer.exe")
-        print("\n📝 使用说明:")
-        print("   1. 将 dist/OCS-AI-Answerer.exe 复制到任意目录")
-        print("   2. 在同目录下创建 .env 文件并配置API密钥")
-        print("   3. 双击 OCS-AI-Answerer.exe 运行")
-        print("\n⚠️  注意事项:")
-        print("   - 首次运行会自动创建 env.template 模板文件")
-        print("   - 请根据模板配置 .env 文件")
-        print("   - 确保 .env 文件与 exe 在同一目录")
-        
-        return True
-        
-    except subprocess.CalledProcessError as e:
-        print(f"\n❌ 打包失败: {e}")
-        return False
-    except Exception as e:
-        print(f"\n❌ 发生错误: {e}")
-        return False
 
 def main():
-    print("="*60)
-    print("  OCS AI Answerer - EXE打包工具")
-    print("="*60 + "\n")
-    
-    # 检查并安装PyInstaller
-    if not check_pyinstaller():
-        print("\n❌ 无法继续，请手动安装 PyInstaller:")
-        print("   pip install pyinstaller")
-        return
-    
-    # 创建spec文件
-    create_spec_file()
-    
-    # 执行打包
-    if build_exe():
-        print("\n🎉 打包完成！")
-    else:
-        print("\n❌ 打包失败，请检查错误信息")
+    npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+    if not npm:
+        raise SystemExit("未找到 npm，请先安装 Node.js。")
+    if importlib.util.find_spec("PyInstaller") is None:
+        raise SystemExit("请先运行 python -m pip install PyInstaller。")
 
-if __name__ == '__main__':
+    if not (FRONTEND / "node_modules").is_dir():
+        subprocess.run([npm, "ci", "--no-audit", "--no-fund"], cwd=FRONTEND, check=True)
+
+    # 单独构建网页，避免把上次打包的 EXE 或本地数据打包进新版本。
+    with TemporaryDirectory(prefix="ocs-package-") as temporary:
+        workspace = Path(temporary)
+        web = workspace / "web"
+        subprocess.run([npm, "run", "build", "--", "--outDir", str(web)], cwd=FRONTEND, check=True)
+        if not (web / "index.html").is_file():
+            raise SystemExit("网页构建未生成 index.html，打包终止。")
+
+        subprocess.run([
+            sys.executable, "-m", "PyInstaller", "--noconfirm", "--onefile",
+            "--name", "OCS-AI-Answerer",
+            "--distpath", str(ROOT / "dist"),
+            "--workpath", str(workspace / "build"),
+            "--specpath", str(workspace),
+            "--add-data", f"{web}:dist",
+            str(ROOT / "ocs_ai_answerer_advanced.py"),
+        ], cwd=ROOT, check=True)
+
+    print("打包完成。程序位于 dist 目录，启动后访问 http://localhost:5000。")
+
+
+if __name__ == "__main__":
     main()
-
-

@@ -5,7 +5,7 @@ echo    构建 OCS AI Answerer 前端
 echo ===================================
 echo.
 
-cd frontend
+cd /d "%~dp0frontend"
 
 echo [1/3] 检查 Node.js...
 where node >nul 2>&1
@@ -16,13 +16,13 @@ if %errorlevel% neq 0 (
 )
 
 node -v
-npm -v
+call npm.cmd -v
 echo.
 
 echo [2/3] 安装依赖...
 if not exist node_modules (
-    npm install
-    if %errorlevel% neq 0 (
+    call npm.cmd install
+    if errorlevel 1 (
         echo ❌ 依赖安装失败
         pause
         exit /b 1
@@ -33,7 +33,7 @@ if not exist node_modules (
 echo.
 
 echo [3/3] 构建生产版本...
-npm run build
+call npm.cmd run build
 if %errorlevel% neq 0 (
     echo ❌ 构建失败
     pause

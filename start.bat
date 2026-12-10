@@ -1,66 +1,34 @@
 @echo off
 chcp 65001 >nul
-echo ╔═══════════════════════════════════════════════════════════╗
-echo ║          OCS智能答题API - 快速启动脚本 (Windows)        ║
-echo ╚═══════════════════════════════════════════════════════════╝
-echo.
+cd /d "%~dp0"
 
-REM 检查Python是否安装
-python --version >nul 2>&1
-if %errorlevel% neq 0 (
-    echo ❌ 错误: 未检测到Python，请先安装Python 3.8+
-    pause
-    exit /b 1
-)
-
-echo ✅ Python已安装
-echo.
-
-REM 检查虚拟环境
-if not exist "venv" (
-    echo 📦 创建虚拟环境...
+if not exist "venv\Scripts\python.exe" (
     python -m venv venv
-    if %errorlevel% neq 0 (
-        echo ❌ 创建虚拟环境失败
-        pause
-        exit /b 1
+    if errorlevel 1 goto failed
+)
+
+venv\Scripts\python.exe -m pip install -r requirements.txt -q
+if errorlevel 1 goto failed
+
+if not exist "dist\index.html" (
+    where npm.cmd >nul 2>&1
+    if errorlevel 1 (
+        echo 请安装 Node.js，然后重新运行。本服务需要构建网页工作台。
+        goto failed
     )
-    echo ✅ 虚拟环境创建成功
+    if not exist "frontend\node_modules" (
+        call npm.cmd --prefix frontend ci
+        if errorlevel 1 goto failed
+    )
+    call npm.cmd --prefix frontend run build
+    if errorlevel 1 goto failed
 )
 
-REM 激活虚拟环境
-echo 🔄 激活虚拟环境...
-call venv\Scripts\activate.bat
+venv\Scripts\python.exe ocs_ai_answerer_advanced.py
+if errorlevel 1 goto failed
+exit /b 0
 
-REM 安装依赖
-echo 📦 检查并安装依赖...
-pip install -r requirements.txt -q
-if %errorlevel% neq 0 (
-    echo ❌ 依赖安装失败
-    pause
-    exit /b 1
-)
-echo ✅ 依赖安装完成
-
-REM 检查.env文件
-if not exist ".env" (
-    echo.
-    echo ⚠️  未找到.env配置文件
-    echo 📝 正在创建.env文件，请编辑后重新运行
-    copy .env.example .env >nul 2>&1
-    echo.
-    echo 请编辑.env文件，填入您的DeepSeek API密钥
-    echo 文件位置: %cd%\.env
-    echo.
-    notepad .env
-    pause
-    exit /b 0
-)
-
-echo.
-echo 🚀 启动API服务...
-echo.
-python ocs_ai_answerer_advanced.py
-
+:failed
+echo 启动失败，请检查上方的错误信息。
 pause
-
+exit /b 1

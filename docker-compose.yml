@@ -1,0 +1,10 @@
+services:
+  ocs-ai-api:
+    build: .
+    ports:
+      - "5000:5000"
+    environment:
+      OCS_ADMIN_TOKEN: ${OCS_ADMIN_TOKEN:-}
+    volumes:
+      - ./logs:/app/data
+    restart: unless-stopped

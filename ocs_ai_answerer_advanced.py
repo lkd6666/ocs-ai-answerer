@@ -26,7 +26,7 @@ OCS脚本智能答题API - 多模型支持版本
     - CSV: 答题记录持久化
 
 作者：开源项目
-版本：v2.2.0
+版本：v3.2.0
 许可：MIT License
 """
 
@@ -41,20 +41,27 @@ import secrets
 import hashlib
 import json
 import logging
-from datetime import datetime
-from io import BytesIO
+import math
+import mimetypes
+import tempfile
+from datetime import datetime, timedelta
 from functools import wraps
-from collections import Counter, defaultdict
+from collections import Counter
+from ipaddress import ip_address
+from pathlib import Path
+from threading import RLock
 from typing import List, Dict, Any, Optional, Tuple
+from urllib.parse import urlsplit, urlunsplit
 
 # ==================== 第三方库导入 ====================
-from flask import Flask, request, jsonify, make_response, redirect, send_from_directory
+from flask import Flask, g, request, jsonify, make_response, redirect, send_from_directory
 from flask_cors import CORS
-from openai import OpenAI
+from openai import Omit, OpenAI
 from dotenv import load_dotenv
+from werkzeug.security import check_password_hash, generate_password_hash
 
-# 加载环境变量
-load_dotenv()
+ENV_FILE = Path(os.getenv('OCS_ENV_FILE', '.env')).resolve()
+load_dotenv(ENV_FILE)
 
 # ==================== 配置区域 ====================
 # 所有配置项都从环境变量读取，支持通过.env文件或系统环境变量设置
@@ -94,23 +101,6 @@ REASONING_EFFORT = os.getenv('REASONING_EFFORT', 'medium')  # low, medium, high
 AUTO_REASONING_FOR_MULTIPLE = os.getenv('AUTO_REASONING_FOR_MULTIPLE', 'true').lower() == 'true'
 AUTO_REASONING_FOR_IMAGES = os.getenv('AUTO_REASONING_FOR_IMAGES', 'true').lower() == 'true'  # 带图片题目自动启用深度思考
 
-# -------------------- AI参数配置 --------------------
-# 控制模型生成的随机性和输出长度
-TEMPERATURE = float(os.getenv('TEMPERATURE', '0.1'))
-
-# max_tokens 限制:
-# - deepseek-chat: [1, 8192] (最大8K)
-# - deepseek-reasoner: [1, 65536] (最大64K)
-# 普通模式的 max_tokens（默认500）
-MAX_TOKENS_RAW = int(os.getenv('MAX_TOKENS', '500'))
-MAX_TOKENS = max(1, min(8192, MAX_TOKENS_RAW))  # 默认限制到8K（deepseek-chat的限制）
-
-# 思考模式的 max_tokens（默认4096，可以更大以支持复杂推理）
-REASONING_MAX_TOKENS_RAW = int(os.getenv('REASONING_MAX_TOKENS', '4096'))
-REASONING_MAX_TOKENS = max(1, min(65536, REASONING_MAX_TOKENS_RAW))  # 限制到64K（deepseek-reasoner的限制）
-
-TOP_P = float(os.getenv('TOP_P', '0.95'))
-
 # -------------------- 网络配置 --------------------
 # 支持HTTP代理、超时控制和自动重试
 HTTP_PROXY = os.getenv('HTTP_PROXY', '')
@@ -134,10 +124,6 @@ CONFIG_EDITABLE_KEYS = (
     'REASONING_EFFORT',
     'AUTO_REASONING_FOR_MULTIPLE',
     'AUTO_REASONING_FOR_IMAGES',
-    'TEMPERATURE',
-    'MAX_TOKENS',
-    'REASONING_MAX_TOKENS',
-    'TOP_P',
     'HTTP_PROXY',
     'HTTPS_PROXY',
     'TIMEOUT',
@@ -151,6 +137,39 @@ CONFIG_EDITABLE_KEYS = (
 MODEL_API_COMPAT_OPENAI = 'openai_compat'
 MODEL_API_RESPONSES = 'responses'
 MODEL_API_CHAT = 'chat_completions'
+MODEL_API_ANTHROPIC = 'anthropic_messages'
+MODEL_API_GEMINI = 'gemini_generate_content'
+MODEL_API_PROTOCOLS = (
+    MODEL_API_COMPAT_OPENAI, MODEL_API_CHAT, MODEL_API_RESPONSES, MODEL_API_ANTHROPIC, MODEL_API_GEMINI,
+)
+NATIVE_MODEL_DEFAULTS = {
+    MODEL_API_ANTHROPIC: ('anthropic', 'https://api.anthropic.com/v1'),
+    MODEL_API_GEMINI: ('google', 'https://generativelanguage.googleapis.com/v1beta'),
+}
+PROVIDER_CONNECTION_FIELDS = ('provider', 'base_url', 'api_protocol', 'api_key')
+PROVIDER_HOST_NAMES = {
+    'api.deepseek.com': 'DeepSeek',
+    'dashscope.aliyuncs.com': '阿里云百炼',
+    'ark.cn-beijing.volces.com': '火山方舟',
+    'api.siliconflow.cn': '硅基流动',
+    'api.moonshot.cn': 'Kimi（月之暗面）',
+    'api.openai.com': 'OpenAI',
+    'api.anthropic.com': 'Anthropic',
+    'generativelanguage.googleapis.com': 'Google Gemini',
+}
+
+
+def provider_has_credentials(provider):
+    return not provider.get('auth_required', True) or bool(provider.get('api_key'))
+
+
+def model_is_available(model):
+    return bool(model and model.get('enabled', True) and model.get('provider_enabled')
+                and model.get('base_url') and provider_has_credentials(model))
+
+
+def catalog_model_name(name, protocol):
+    return name.removeprefix('models/') if protocol == MODEL_API_GEMINI else name
 
 # ==================== 配置区域结束 ====================
 
@@ -164,6 +183,7 @@ HTTP_NOT_FOUND = 404
 HTTP_TOO_MANY_REQUESTS = 429
 HTTP_SERVER_ERROR = 500
 HTTP_SERVICE_UNAVAILABLE = 503
+SERVICE_VERSION = '3.2.0'
 
 # CSV文件列名（用于确保一致性）
 CSV_HEADERS = [
@@ -189,6 +209,47 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 REQUEST_TRACE_LOG_FILE = os.getenv('REQUEST_TRACE_LOG_FILE', 'ocs_request_trace.log')
+MAX_ANSWER_BODY = 48 * 1024 * 1024
+
+
+def write_file_atomically(path, content: str) -> None:
+    path = Path(path)
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False) as temp:
+        temp_path = Path(temp.name)
+        try:
+            temp.write(content)
+        except BaseException:
+            temp.close()
+            temp_path.unlink(missing_ok=True)
+            raise
+    try:
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def http_url(value: str):
+    """Parse an HTTP(S) URL without credentials or a fragment."""
+    if not isinstance(value, str) or any(char.isspace() for char in value):
+        return None
+    try:
+        url = urlsplit(value)
+        _ = url.port
+    except ValueError:
+        return None
+    if url.scheme in {'http', 'https'} and url.hostname and url.username is None and not url.fragment:
+        return url
+    return None
+
+
+def summarize_trace_payload(value):
+    if isinstance(value, dict):
+        return {key: summarize_trace_payload(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [summarize_trace_payload(item) for item in value]
+    if isinstance(value, str) and value.startswith('data:'):
+        return f'[图片数据，{len(value)} 字符]'
+    return value
 
 
 def write_request_trace(event: str, request_id: str, payload: Dict[str, Any]) -> None:
@@ -197,7 +258,7 @@ def write_request_trace(event: str, request_id: str, payload: Dict[str, Any]) ->
         "timestamp": datetime.now().isoformat(),
         "event": event,
         "request_id": request_id,
-        "payload": payload
+        "payload": summarize_trace_payload(payload)
     }
 
     try:
@@ -222,16 +283,18 @@ def summarize_messages_for_trace(messages: List[Dict[str, Any]]) -> List[Dict[st
         compact_content = []
         for item in content or []:
             item_type = item.get("type")
-            if item_type == "text":
+            if item_type in {"text", "input_text"}:
                 compact_content.append({
                     "type": "text",
                     "text": item.get("text", "")
                 })
-            elif item_type == "image_url":
-                image_url = item.get("image_url", {}).get("url", "")
+            elif item_type in {"image_url", "input_image"}:
+                image_url = item.get("image_url", "")
+                if isinstance(image_url, dict):
+                    image_url = image_url.get("url", "")
                 compact_content.append({
                     "type": "image_url",
-                    "preview": image_url[:64] + ("..." if len(image_url) > 64 else "")
+                    "preview": summarize_trace_payload(image_url)
                 })
         summarized.append({
             "role": message.get("role"),
@@ -264,26 +327,23 @@ def create_http_client(timeout: Optional[float] = None, follow_redirects: bool =
 
 def validate_config_updates(config_data: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
     """校验可编辑配置，避免写入会导致重启失败的非法值。"""
-    validators = {
-        'TEMPERATURE': lambda value: float(value),
-        'TOP_P': lambda value: float(value),
-        'TIMEOUT': lambda value: float(value),
-        'MAX_TOKENS': lambda value: int(value),
-        'REASONING_MAX_TOKENS': lambda value: int(value),
-        'MAX_RETRIES': lambda value: int(value),
-        'PORT': lambda value: int(value),
-    }
+    for key, value in config_data.items():
+        if value is not None and (not isinstance(value, (str, bool, int, float)) or re.search(r'[\r\n\x00]', str(value))):
+            return False, f"{key} 的值无效"
 
-    for key, parser in validators.items():
+    for key, parser, check in (
+        ('TIMEOUT', float, lambda value: math.isfinite(value) and value > 0),
+        ('MAX_RETRIES', int, lambda value: value >= 0),
+        ('PORT', int, lambda value: 1 <= value <= 65535),
+    ):
         if key not in config_data:
             continue
-        value = config_data.get(key)
-        if value in ('', None):
-            return False, f"{key} 不能为空"
         try:
-            parser(value)
+            if check(parser(config_data[key])):
+                continue
         except (TypeError, ValueError):
-            return False, f"{key} 的值无效: {value}"
+            pass
+        return False, f"{key} 的值无效"
 
     bool_keys = {
         'ENABLE_REASONING',
@@ -314,8 +374,6 @@ def reload_runtime_config():
     """
     global ENABLE_REASONING, REASONING_EFFORT
     global AUTO_REASONING_FOR_MULTIPLE, AUTO_REASONING_FOR_IMAGES
-    global TEMPERATURE, MAX_TOKENS_RAW, MAX_TOKENS
-    global REASONING_MAX_TOKENS_RAW, REASONING_MAX_TOKENS, TOP_P
     global HTTP_PROXY, HTTPS_PROXY, TIMEOUT, MAX_RETRIES
 
     try:
@@ -323,13 +381,6 @@ def reload_runtime_config():
         REASONING_EFFORT = os.getenv('REASONING_EFFORT', 'medium')
         AUTO_REASONING_FOR_MULTIPLE = os.getenv('AUTO_REASONING_FOR_MULTIPLE', 'true').lower() == 'true'
         AUTO_REASONING_FOR_IMAGES = os.getenv('AUTO_REASONING_FOR_IMAGES', 'true').lower() == 'true'
-
-        TEMPERATURE = float(os.getenv('TEMPERATURE', '0.1'))
-        MAX_TOKENS_RAW = int(os.getenv('MAX_TOKENS', '500'))
-        MAX_TOKENS = max(1, min(8192, MAX_TOKENS_RAW))
-        REASONING_MAX_TOKENS_RAW = int(os.getenv('REASONING_MAX_TOKENS', '4096'))
-        REASONING_MAX_TOKENS = max(1, min(65536, REASONING_MAX_TOKENS_RAW))
-        TOP_P = float(os.getenv('TOP_P', '0.95'))
 
         HTTP_PROXY = os.getenv('HTTP_PROXY', '')
         HTTPS_PROXY = os.getenv('HTTPS_PROXY', '')
@@ -350,62 +401,13 @@ def reload_runtime_config():
 # ==================== 自定义模型管理 ====================
 
 class CustomModelManager:
-    """
-    自定义模型管理器：管理用户自定义的AI模型配置
-    
-    功能：
-        1. 模型CRUD：添加、删除、更新、查询自定义模型
-        2. 多模态支持：标记模型是否支持图片输入
-        3. Token配置：每个模型可单独配置token参数
-        4. 题型映射：为不同题型指定使用的模型
-        5. 持久化存储：配置保存到JSON文件
-    
-    数据结构：
-        models = {
-            'model_id': {
-                'name': '模型显示名称',
-                'provider': '提供商类型（openai/custom）',
-                'api_key': 'API密钥',
-                'base_url': '基础URL',
-                'model_name': '实际模型名称',
-                'is_multimodal': True/False,
-                'max_tokens': 整数,
-                'temperature': 浮点数,
-                'top_p': 浮点数,
-                'supports_reasoning': True/False,
-                'enabled': True/False,
-                'created_at': '创建时间',
-                'updated_at': '更新时间'
-            }
-        }
-        
-        question_type_models = {
-            'single': {
-                'models': ['model_id1', 'model_id2'],
-                'enable_reasoning': False
-            },
-            'multiple': {
-                'models': ['model_id1'],
-                'enable_reasoning': True
-            },
-            'judgement': {
-                'models': ['model_id1'],
-                'enable_reasoning': False
-            },
-            'completion': {
-                'models': ['model_id1'],
-                'enable_reasoning': False
-            },
-            'image': {
-                'models': ['model_id2'],
-                'enable_reasoning': False
-            }
-        }
-    """
+    """以供应商保存连接配置，以模型 ID 保存能力与题型路由。"""
     
     def __init__(self, config_file: str = 'custom_models.json'):
         """初始化自定义模型管理器"""
         self.config_file = config_file
+        self.lock = RLock()
+        self.providers = {}
         self.models = {}
         self.metadata = {
             'builtin_presets_bootstrap_version': 0
@@ -425,6 +427,7 @@ class CustomModelManager:
             try:
                 with open(self.config_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
+                    self.providers = data.get('providers', {})
                     self.models = data.get('models', {})
                     self.metadata = data.get('metadata', self.metadata)
                     self.question_type_models = data.get('question_type_models', self.question_type_models)
@@ -433,8 +436,7 @@ class CustomModelManager:
                     self.metadata = {'builtin_presets_bootstrap_version': 0}
                 if state_changed:
                     self._save_config()
-                    logger.info("🧹 已清理无效题型映射并回写配置")
-                logger.info(f"✅ 已加载 {len(self.models)} 个自定义模型")
+                logger.info("已加载 %s 个供应商、%s 个模型", len(self.providers), len(self.models))
             except Exception as e:
                 logger.error(f"❌ 加载自定义模型配置失败: {e}")
         else:
@@ -444,14 +446,14 @@ class CustomModelManager:
         """保存配置到文件"""
         try:
             data = {
+                'providers': self.providers,
                 'models': self.models,
                 'metadata': self.metadata,
                 'question_type_models': self.question_type_models,
-                'version': '1.0',
+                'version': '2.0',
                 'updated_at': datetime.now().isoformat()
             }
-            with open(self.config_file, 'w', encoding='utf-8') as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
+            write_file_atomically(self.config_file, json.dumps(data, indent=2, ensure_ascii=False))
             logger.info(f"✅ 自定义模型配置已保存")
             return True
         except Exception as e:
@@ -472,14 +474,30 @@ class CustomModelManager:
                 normalized_config['is_builtin'] = bool(normalized_config.get('is_system', False))
             normalized_config.pop('is_system', None)
             normalized_config.setdefault('is_multimodal', False)
-            normalized_config.setdefault('max_tokens', 2000)
-            normalized_config.setdefault('temperature', 0.1)
-            normalized_config.setdefault('top_p', 0.95)
+            normalized_config.pop('temperature', None)
+            normalized_config.pop('top_p', None)
+            if type(normalized_config.get('max_tokens')) is not int or normalized_config['max_tokens'] < 1:
+                normalized_config.pop('max_tokens', None)
+            provider = self.providers.get(normalized_config.get('provider_id'), {})
+            base = http_url(normalized_config.get('base_url') or provider.get('base_url', ''))
+            if (
+                model_id == PRESET_DEEPSEEK_V4_FLASH
+                and base and base.hostname == 'api.deepseek.com'
+                and normalized_config.get('model_name') == 'deepseek-v4-flash'
+            ):
+                normalized_config['model_name'] = 'deepseek-flash'
+                normalized_config['name'] = (
+                    'DeepSeek Flash' if normalized_config.get('name') == 'DeepSeek V4 Flash'
+                    else normalized_config.get('name', 'DeepSeek Flash')
+                )
+                normalized_config['is_multimodal'] = True
+                if normalized_config.get('max_tokens') == 500:
+                    normalized_config.pop('max_tokens')
             normalized_config.setdefault('supports_reasoning', False)
             normalized_config.setdefault('reasoning_param_name', 'reasoning_effort')
             normalized_config.setdefault('reasoning_param_value', 'medium')
-            normalized_config.setdefault('api_protocol', MODEL_API_COMPAT_OPENAI)
             normalized_config.setdefault('enabled', True)
+            normalized_config = self._separate_legacy_connection(normalized_config)
             if normalized_config != model_config:
                 changed = True
             normalized_models[model_id] = normalized_config
@@ -496,6 +514,56 @@ class CustomModelManager:
             changed = True
 
         return changed
+
+    def _separate_legacy_connection(self, model):
+        if 'provider_id' in model:
+            return {field: value for field, value in model.items() if field not in PROVIDER_CONNECTION_FIELDS}
+
+        protocol = model.get('api_protocol', MODEL_API_COMPAT_OPENAI)
+        default_provider, default_url = NATIVE_MODEL_DEFAULTS.get(protocol, ('openai', ''))
+        base_url = model.get('base_url') or default_url
+        connection = {
+            'provider': model.get('provider') or default_provider,
+            'api_protocol': protocol,
+            'base_url': base_url.rstrip('/') if isinstance(base_url, str) else '',
+            'api_key': model.get('api_key') or '',
+        }
+        for provider_id, provider in self.providers.items():
+            if (provider.get('enabled', True) and provider.get('auth_required', True)
+                    and all(provider.get(field) == value for field, value in connection.items())):
+                break
+        else:
+            base = http_url(connection['base_url'])
+            host = base.hostname if base else ''
+            label = PROVIDER_HOST_NAMES.get(host, host or connection['provider'])
+            labels = {provider['name'] for provider in self.providers.values()}
+            name, suffix = label, 2
+            while name in labels:
+                name = f'{label} ({suffix})'
+                suffix += 1
+            provider_id = 'provider_' + secrets.token_hex(8)
+            self.providers[provider_id] = {**connection, 'name': name, 'enabled': True, 'auth_required': True}
+        return {'provider_id': provider_id, **{
+            field: value for field, value in model.items() if field not in PROVIDER_CONNECTION_FIELDS
+        }}
+
+    def save_provider(self, provider_id, config):
+        previous = self.providers.get(provider_id)
+        self.providers[provider_id] = config
+        if self._save_config():
+            return True
+        if previous is None:
+            del self.providers[provider_id]
+        else:
+            self.providers[provider_id] = previous
+        return False
+
+    def delete_provider(self, provider_id):
+        previous = self.providers.pop(provider_id)
+        if self._save_config():
+            return True
+        self.providers[provider_id] = previous
+        return False
 
     def _normalize_question_type_mappings(self, mappings: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         """统一题型映射为字典格式。"""
@@ -575,51 +643,21 @@ class CustomModelManager:
 
         return changed
     
-    def add_model(self, model_id: str, model_config: Dict[str, Any]) -> Tuple[bool, str]:
-        """
-        添加自定义模型
-        
-        Args:
-            model_id: 模型唯一标识
-            model_config: 模型配置字典
-        
-        Returns:
-            (是否成功, 消息)
-        """
-        # 验证必需字段
-        required_fields = ['name', 'provider', 'api_key', 'base_url', 'model_name']
-        for field in required_fields:
-            if field not in model_config:
-                return False, f"缺少必需字段: {field}"
-        
-        # 检查是否已存在
-        if model_id in self.models:
-            return False, f"模型ID已存在: {model_id}"
-        
-        # 添加默认值
-        model_config.setdefault('is_multimodal', False)
-        model_config.setdefault('max_tokens', 2000)
-        model_config.setdefault('temperature', 0.1)
-        model_config.setdefault('top_p', 0.95)
-        model_config.setdefault('supports_reasoning', False)
-        model_config.setdefault('reasoning_param_name', 'reasoning_effort')  # 思考参数名称
-        model_config.setdefault('reasoning_param_value', 'medium')  # 思考参数值
-        model_config.setdefault('api_protocol', MODEL_API_COMPAT_OPENAI)
-        model_config.setdefault('enabled', True)
-        model_config.setdefault('is_builtin', False)  # 标记是否为内置预设
-        model_config['created_at'] = datetime.now().isoformat()
-        model_config['updated_at'] = datetime.now().isoformat()
-        
-        # 保存模型
-        self.models[model_id] = model_config
-        
+    def add_models(self, models):
+        if not models:
+            return True
+        previous = self.models.copy()
+        now = datetime.now().isoformat()
+        for model_id, model in models.items():
+            self.models[model_id] = {
+                'is_multimodal': False, 'supports_reasoning': False,
+                'reasoning_param_name': 'reasoning_effort', 'reasoning_param_value': 'medium',
+                'enabled': True, 'is_builtin': False, **model, 'created_at': now, 'updated_at': now,
+            }
         if self._save_config():
-            logger.info(f"✅ 已添加自定义模型: {model_id} - {model_config['name']}")
-            return True, "模型添加成功"
-        else:
-            # 回滚
-            del self.models[model_id]
-            return False, "保存配置失败"
+            return True
+        self.models = previous
+        return False
     
     def update_model(self, model_id: str, model_config: Dict[str, Any]) -> Tuple[bool, str]:
         """更新模型配置"""
@@ -636,7 +674,7 @@ class CustomModelManager:
         model_config['is_builtin'] = self.models[model_id].get('is_builtin', False)
         model_config.pop('is_system', None)
         
-        self.models[model_id].update(model_config)
+        self.models[model_id] = {**self.models[model_id], **model_config}
         self._sanitize_question_type_mappings()
         
         if self._save_config():
@@ -671,14 +709,27 @@ class CustomModelManager:
             return False, "保存配置失败"
     
     def get_model(self, model_id: str) -> Optional[Dict[str, Any]]:
-        """获取单个模型配置"""
-        return self.models.get(model_id)
+        """为运行时和旧接口解析共享的供应商配置。"""
+        with self.lock:
+            model = self.models.get(model_id)
+            if model is None:
+                return None
+            provider = self.providers.get(model.get('provider_id'), {})
+            return {
+                **model, **{field: provider.get(field, '') for field in PROVIDER_CONNECTION_FIELDS},
+                'provider_name': provider.get('name', ''),
+                'provider_enabled': provider.get('enabled', True) if provider else False,
+                'auth_required': provider.get('auth_required', True),
+            }
     
     def get_all_models(self, enabled_only: bool = False) -> Dict[str, Dict[str, Any]]:
         """获取所有模型配置"""
-        if enabled_only:
-            return {k: v for k, v in self.models.items() if v.get('enabled', True)}
-        return self.models.copy()
+        with self.lock:
+            resolved = {model_id: self.get_model(model_id) for model_id in self.models}
+            if enabled_only:
+                return {model_id: model for model_id, model in resolved.items()
+                        if model.get('enabled', True) and model['provider_enabled']}
+            return resolved
     
     def set_question_type_models(self, question_type: str, model_ids: List[str], enable_reasoning: bool = None) -> Tuple[bool, str]:
         """
@@ -735,11 +786,8 @@ class CustomModelManager:
     
     def get_question_type_models(self, question_type: str) -> List[str]:
         """获取题型使用的模型列表"""
-        config = self.question_type_models.get(question_type, {})
-        if isinstance(config, dict):
-            return config.get('models', [])
-        # 兼容旧格式
-        return config if isinstance(config, list) else []
+        with self.lock:
+            return self.question_type_models.get(question_type, {}).get('models', []).copy()
     
     def get_question_type_reasoning(self, question_type: str) -> bool:
         """获取题型的思考模式配置"""
@@ -759,25 +807,7 @@ class CustomModelManager:
         Returns:
             模型ID或None
         """
-        # 如果有图片，优先使用图片题专用模型
-        if has_images:
-            image_models = self.get_question_type_models('image')
-            for model_id in image_models:
-                model = self.get_model(model_id)
-                if model and model.get('enabled', True) and model.get('is_multimodal', False):
-                    return model_id
-        
-        # 使用题型对应的模型
-        type_models = self.get_question_type_models(question_type)
-        for model_id in type_models:
-            model = self.get_model(model_id)
-            if model and model.get('enabled', True):
-                # 如果有图片，必须是多模态模型
-                if has_images and not model.get('is_multimodal', False):
-                    continue
-                return model_id
-        
-        return None
+        return next(iter(self.get_available_model_ids_for_question(question_type, has_images)), None)
 
     def get_available_model_ids_for_question(self, question_type: str, has_images: bool = False) -> List[str]:
         """获取指定题目的可用模型列表，保留优先级与图片题回退顺序。"""
@@ -789,7 +819,7 @@ class CustomModelManager:
                 if model_id in seen:
                     continue
                 model = self.get_model(model_id)
-                if not model or not model.get('enabled', True):
+                if not model_is_available(model):
                     continue
                 if require_multimodal and not model.get('is_multimodal', False):
                     continue
@@ -805,13 +835,17 @@ class CustomModelManager:
     def has_available_multimodal_model(self) -> bool:
         """是否存在启用中的多模态模型。"""
         return any(
-            model.get('enabled', True) and model.get('is_multimodal', False)
-            for model in self.models.values()
+            model_is_available(model) and model.get('is_multimodal', False)
+            for model in self.get_all_models().values()
         )
 
     def get_runtime_summary(self) -> Dict[str, Any]:
         """返回当前运行时模型概览。"""
-        enabled_models = self.get_all_models(enabled_only=True)
+        with self.lock:
+            return self._runtime_summary()
+
+    def _runtime_summary(self):
+        enabled_models = [model for model in self.get_all_models().values() if model_is_available(model)]
         mapped_types = {}
         ready_types = []
 
@@ -824,15 +858,20 @@ class CustomModelManager:
 
         can_answer_any = bool(ready_types)
         if not self.models:
-            init_error = "未配置任何模型，请到模型管理页添加或启用模型"
+            init_error = "未配置任何模型，请到供应商页面添加模型"
         elif not enabled_models:
-            init_error = "所有模型均已禁用，请到模型管理页启用至少一个模型"
+            init_error = "没有可用模型，请检查供应商连接和模型状态"
         elif not can_answer_any:
             init_error = "未为任何题型配置可用模型，请到模型管理页设置题型映射"
         else:
             init_error = None
 
         return {
+            'provider_count': len(self.providers),
+            'configured_provider_count': sum(
+                bool(provider.get('enabled', True) and provider.get('base_url') and provider_has_credentials(provider))
+                for provider in self.providers.values()
+            ),
             'model_count': len(self.models),
             'enabled_model_count': len(enabled_models),
             'mapped_question_types': mapped_types,
@@ -843,7 +882,7 @@ class CustomModelManager:
         }
 
 # 全局自定义模型管理器
-custom_model_manager = CustomModelManager()
+custom_model_manager = CustomModelManager(os.getenv('OCS_MODELS_FILE', 'custom_models.json'))
 
 def build_builtin_preset_config(
     preset_id: str,
@@ -854,16 +893,16 @@ def build_builtin_preset_config(
 
     if preset_id == PRESET_DEEPSEEK_V4_FLASH:
         api_key = source_config.get('api_key', DEEPSEEK_API_KEY)
+        base_url = source_config.get('base_url', DEEPSEEK_BASE_URL)
+        parsed_url = http_url(base_url)
+        official = parsed_url and parsed_url.hostname == 'api.deepseek.com'
         config = {
-            'name': 'DeepSeek V4 Flash',
+            'name': 'DeepSeek Flash',
             'provider': 'openai',
             'api_key': api_key,
-            'base_url': source_config.get('base_url', DEEPSEEK_BASE_URL),
-            'model_name': 'deepseek-v4-flash',
-            'is_multimodal': False,
-            'max_tokens': source_config.get('max_tokens', MAX_TOKENS),
-            'temperature': source_config.get('temperature', TEMPERATURE),
-            'top_p': source_config.get('top_p', TOP_P),
+            'base_url': base_url,
+            'model_name': 'deepseek-flash' if official else 'deepseek-v4-flash',
+            'is_multimodal': bool(official),
             'supports_reasoning': True,
             'reasoning_param_name': source_config.get('reasoning_param_name', 'reasoning_effort'),
             'reasoning_param_value': source_config.get('reasoning_param_value', REASONING_EFFORT),
@@ -880,9 +919,6 @@ def build_builtin_preset_config(
             'base_url': source_config.get('base_url', DEEPSEEK_BASE_URL),
             'model_name': 'deepseek-v4-pro',
             'is_multimodal': False,
-            'max_tokens': source_config.get('max_tokens', REASONING_MAX_TOKENS),
-            'temperature': source_config.get('temperature', TEMPERATURE),
-            'top_p': source_config.get('top_p', TOP_P),
             'supports_reasoning': True,
             'reasoning_param_name': source_config.get('reasoning_param_name', 'reasoning_effort'),
             'reasoning_param_value': source_config.get('reasoning_param_value', REASONING_EFFORT),
@@ -899,9 +935,6 @@ def build_builtin_preset_config(
             'base_url': source_config.get('base_url', DOUBAO_BASE_URL),
             'model_name': source_config.get('model_name', DOUBAO_MODEL),
             'is_multimodal': True,
-            'max_tokens': source_config.get('max_tokens', MAX_TOKENS),
-            'temperature': source_config.get('temperature', TEMPERATURE),
-            'top_p': source_config.get('top_p', TOP_P),
             'supports_reasoning': True,
             'reasoning_param_name': source_config.get('reasoning_param_name', 'reasoning_effort'),
             'reasoning_param_value': source_config.get('reasoning_param_value', REASONING_EFFORT),
@@ -910,74 +943,46 @@ def build_builtin_preset_config(
             'is_builtin': True
         }
 
+    if source_config.get('max_tokens'):
+        config['max_tokens'] = source_config['max_tokens']
     return config
 
 
 def bootstrap_builtin_presets():
-    """首次将旧系统模型和 .env 凭据迁移为可编辑的内置预设。"""
+    """首次导入 .env 凭据，保留已保存的模型标识和路由。"""
     manager = custom_model_manager
     current_version = int(manager.metadata.get('builtin_presets_bootstrap_version', 0) or 0)
     if current_version >= BUILTIN_PRESET_BOOTSTRAP_VERSION:
         return
 
-    changed = False
-    legacy_models = {}
+    existing_presets = {preset_id: preset_id for preset_id in BUILTIN_PRESET_IDS if preset_id in manager.models}
     for legacy_id, preset_id in LEGACY_PRESET_ID_MAP.items():
-        legacy_config = manager.models.pop(legacy_id, None)
-        if legacy_config:
-            legacy_models[legacy_id] = legacy_config
-            changed = True
+        if legacy_id in manager.models:
+            existing_presets.setdefault(preset_id, legacy_id)
 
-    preset_sources = {
-        PRESET_DEEPSEEK_V4_FLASH: (
-            legacy_models.get('system_deepseek_chat')
-            or legacy_models.get('system_deepseek')
-        ),
-        PRESET_DEEPSEEK_V4_PRO: (
-            legacy_models.get('system_deepseek_reasoner')
-            or legacy_models.get('system_deepseek_chat')
-            or legacy_models.get('system_deepseek')
-        ),
-        PRESET_DOUBAO: legacy_models.get('system_doubao')
-    }
-
+    added = {}
     for preset_id in BUILTIN_PRESET_IDS:
-        if preset_id in manager.models:
-            manager.models[preset_id]['is_builtin'] = True
-            manager.models[preset_id].pop('is_system', None)
+        if preset_id in existing_presets:
             continue
 
-        preset_config = build_builtin_preset_config(preset_id, preset_sources.get(preset_id))
+        preset_config = build_builtin_preset_config(preset_id)
+        if not preset_config['api_key']:
+            continue
         preset_config['created_at'] = datetime.now().isoformat()
         preset_config['updated_at'] = datetime.now().isoformat()
-        manager.models[preset_id] = preset_config
-        changed = True
-
-    for question_type, config in manager.question_type_models.items():
-        if not isinstance(config, dict):
-            continue
-        replaced_ids = []
-        seen = set()
-        for model_id in config.get('models', []):
-            mapped_id = LEGACY_PRESET_ID_MAP.get(model_id, model_id)
-            if mapped_id not in manager.models or mapped_id in seen:
-                continue
-            replaced_ids.append(mapped_id)
-            seen.add(mapped_id)
-        if replaced_ids != config.get('models', []):
-            manager.question_type_models[question_type]['models'] = replaced_ids
-            changed = True
+        added[preset_id] = manager._separate_legacy_connection(preset_config)
+    manager.models.update(added)
 
     default_mappings = {
         'single': [PRESET_DEEPSEEK_V4_FLASH],
         'multiple': [PRESET_DEEPSEEK_V4_PRO, PRESET_DEEPSEEK_V4_FLASH],
         'judgement': [PRESET_DEEPSEEK_V4_FLASH],
         'completion': [PRESET_DEEPSEEK_V4_FLASH],
-        'image': [PRESET_DOUBAO]
+        'image': [PRESET_DEEPSEEK_V4_FLASH, PRESET_DOUBAO]
     }
 
     for question_type, default_ids in default_mappings.items():
-        if manager.get_question_type_models(question_type):
+        if not added or manager.get_question_type_models(question_type):
             continue
 
         available_ids = []
@@ -995,10 +1000,7 @@ def bootstrap_builtin_presets():
 
     manager.metadata['builtin_presets_bootstrap_version'] = BUILTIN_PRESET_BOOTSTRAP_VERSION
     manager.metadata['builtin_presets_bootstrapped_at'] = datetime.now().isoformat()
-    changed = True
-
-    if changed:
-        manager._save_config()
+    if manager._save_config():
         logger.info("✅ 已完成内置预设初始化/迁移")
 
 
@@ -1009,213 +1011,307 @@ except Exception as e:
 
 # ==================== 安全认证系统 ====================
 
-class SecurityManager:
-    """
-    安全管理器：处理API密钥认证和请求限流
-    
-    功能：
-        1. 密钥管理：生成、验证和更新访问密钥
-        2. 限流保护：基于IP的失败尝试记录和限流
-        3. 密钥存储：使用SHA256哈希存储密钥，保证安全性
-    
-    Attributes:
-        key_file (str): 密钥文件路径
-        secret_key_hash (str): 密钥的SHA256哈希值
-        failed_attempts (defaultdict): IP到失败时间戳列表的映射
-        rate_limit_attempts (int): 允许的最大连续失败次数
-        rate_limit_window (int): 限流时间窗口（秒）
-    """
-    
-    def __init__(self, key_file=SECRET_KEY_FILE):
-        self.key_file = key_file
-        self.secret_key_hash = None
-        self.failed_attempts = defaultdict(list)  # IP -> [timestamp1, timestamp2, ...]
-        self.rate_limit_attempts = RATE_LIMIT_ATTEMPTS
-        self.rate_limit_window = RATE_LIMIT_WINDOW
-        
-        # 初始化密钥
-        self._init_secret_key()
-    
-    def _init_secret_key(self):
-        """
-        初始化访问密钥
-        
-        行为：
-            - 如果密钥文件存在：加载现有密钥的哈希值
-            - 如果密钥文件不存在：生成新的随机密钥并保存
-        
-        注意：
-            首次生成时会在日志中显示明文密钥，请妥善保管
-        """
-        if os.path.exists(self.key_file):
-            # 加载现有密钥
-            try:
-                with open(self.key_file, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    self.secret_key_hash = data.get('key_hash')
-                    logger.info(f"✅ 已加载现有访问密钥")
-            except Exception as e:
-                logger.error(f"❌ 加载密钥失败: {e}，将生成新密钥")
-                self._generate_new_key()
-        else:
-            # 首次启动，生成新密钥
-            self._generate_new_key()
-    
-    def _generate_new_key(self):
-        """
-        生成新的64位随机密钥
-        
-        过程：
-            1. 使用secrets.token_hex生成256位熵的随机密钥
-            2. 计算密钥的SHA256哈希值用于验证
-            3. 将密钥和哈希值保存到文件
-            4. 在日志中显示明文密钥（仅此一次）
-        
-        安全性：
-            - 使用加密安全的随机数生成器
-            - 只在首次生成时保存明文密钥到文件
-            - 后续只使用哈希值进行验证
-        """
-        # 生成64位随机hex字符串（256位熵）
-        raw_key = secrets.token_hex(32)  # 32字节 = 64个hex字符
-        
-        # 存储密钥的SHA256哈希值
-        self.secret_key_hash = hashlib.sha256(raw_key.encode()).hexdigest()
-        
-        # 保存到文件
-        try:
-            with open(self.key_file, 'w', encoding='utf-8') as f:
-                json.dump({
-                    'key_hash': self.secret_key_hash,
-                    'created_at': datetime.now().isoformat(),
-                    'raw_key': raw_key  # 仅首次生成时保存明文密钥
-                }, f, indent=2)
-            
-            logger.info("=" * 80)
-            logger.info("🔐 首次启动：已生成访问密钥")
-            logger.info("=" * 80)
-            logger.info(f"   访问密钥: {raw_key}")
-            logger.info("=" * 80)
-            logger.info(f"⚠️  请妥善保管此密钥！")
-            logger.info(f"   - 密钥已保存到: {self.key_file}")
-            logger.info(f"   - 访问配置页面和敏感接口需要此密钥")
-            logger.info(f"   - 可在配置页面修改密钥")
-            logger.info("=" * 80)
-        except Exception as e:
-            logger.error(f"❌ 保存密钥失败: {e}")
-    
-    def verify_key(self, provided_key: str) -> bool:
-        """
-        验证提供的密钥是否正确
-        
-        Args:
-            provided_key: 用户提供的密钥
-        
-        Returns:
-            bool: 密钥正确返回True，否则返回False
-        
-        实现：
-            通过比较SHA256哈希值来验证密钥，避免明文比较
-        """
-        if not provided_key:
-            return False
-        
-        provided_hash = hashlib.sha256(provided_key.encode()).hexdigest()
-        return provided_hash == self.secret_key_hash
-    
-    def update_key(self, old_key: str, new_key: str) -> Tuple[bool, str]:
-        """更新密钥"""
-        # 验证旧密钥
-        if not self.verify_key(old_key):
-            return False, "旧密钥错误"
-        
-        # 验证新密钥格式（至少8字符，像普通密码）
-        if len(new_key) < 8:
-            return False, "新密钥长度至少8字符"
-        
-        # 生成新密钥的哈希
-        new_hash = hashlib.sha256(new_key.encode()).hexdigest()
-        
-        # 保存新密钥
-        try:
-            with open(self.key_file, 'w', encoding='utf-8') as f:
-                json.dump({
-                    'key_hash': new_hash,
-                    'updated_at': datetime.now().isoformat()
-                }, f, indent=2)
-            
-            self.secret_key_hash = new_hash
-            logger.info("✅ 访问密钥已更新")
-            return True, "密钥更新成功"
-        except Exception as e:
-            logger.error(f"❌ 更新密钥失败: {e}")
-            return False, f"更新失败: {str(e)}"
-    
-    def check_rate_limit(self, ip: str) -> Tuple[bool, str]:
-        """检查IP是否被限流"""
-        now = time.time()
-        
-        # 清理过期的失败记录
-        self.failed_attempts[ip] = [
-            ts for ts in self.failed_attempts[ip]
-            if now - ts < self.rate_limit_window
-        ]
-        
-        # 检查是否超过限制
-        if len(self.failed_attempts[ip]) >= self.rate_limit_attempts:
-            remaining_time = int(self.rate_limit_window - (now - self.failed_attempts[ip][0]))
-            return False, f"错误次数过多，请{remaining_time}秒后重试"
-        
-        return True, ""
-    
-    def record_failed_attempt(self, ip: str):
-        """记录失败的认证尝试"""
-        self.failed_attempts[ip].append(time.time())
-    
-    def clear_failed_attempts(self, ip: str):
-        """清除失败记录（认证成功后调用）"""
-        if ip in self.failed_attempts:
-            del self.failed_attempts[ip]
+DEFAULT_ANSWER_TOKEN_ID = 'default'
 
-# 全局安全管理器
+
+class SecurityManager:
+    """Persist separate credentials for the dashboard and the answer endpoint."""
+
+    def __init__(self, key_file=SECRET_KEY_FILE):
+        self.key_file = Path(key_file)
+        self.lock = RLock()
+        self.failed_attempts = {}
+        self.credentials = {}
+        self.legacy_generated = False
+        if self.key_file.exists():
+            self.credentials = json.loads(self.key_file.read_text(encoding='utf-8'))
+            had_raw_key = bool(self.credentials.pop('raw_key', None))
+            if had_raw_key:
+                self.credentials['legacy_generated'] = True
+            legacy_answer_hash = self.credentials.pop('answer_key_hash', None)
+            if legacy_answer_hash:
+                tokens = self.credentials.setdefault('answer_tokens', {})
+                tokens.setdefault(DEFAULT_ANSWER_TOKEN_ID, self.new_answer_token('原有答题令牌', legacy_answer_hash))
+            if had_raw_key or legacy_answer_hash:
+                self._save(self.credentials)
+            self.legacy_generated = bool(self.credentials.get('legacy_generated'))
+
+        bootstrap_token = os.getenv('OCS_ADMIN_TOKEN', '')
+        if bootstrap_token and self.setup_required:
+            self.setup(bootstrap_token)
+
+    @property
+    def setup_required(self):
+        return not self.credentials.get('key_hash') or self.legacy_generated
+
+    @staticmethod
+    def validate_token(token, scope):
+        if scope == 'admin':
+            if not isinstance(token, str) or not 8 <= len(token) <= 256 or not token.strip() or not token.isprintable():
+                raise ValueError('管理密码需要 8 到 256 个可输入的字符')
+            return
+        if not isinstance(token, str) or not re.fullmatch(r'[!-~]{16,256}', token):
+            raise ValueError('答题令牌需要 16 到 256 个字符，可用字母、数字和英文符号')
+
+    def _save(self, credentials):
+        write_file_atomically(self.key_file, json.dumps(credentials, indent=2))
+
+    @property
+    def answer_tokens(self):
+        return self.credentials.get('answer_tokens', {})
+
+    def has_active_answer_tokens(self):
+        return any(record['enabled'] for record in self.answer_tokens.values())
+
+    @staticmethod
+    def new_answer_token(name, key_hash=''):
+        return {
+            'name': name, 'key_hash': key_hash, 'enabled': True,
+            'created_at': datetime.now().astimezone().isoformat(timespec='seconds'),
+            'last_used_at': None, 'requests': 0, 'successes': 0,
+            'input_tokens': None, 'output_tokens': None, 'total_tokens': None,
+        }
+
+    @staticmethod
+    def answer_token_usage(record):
+        if 'total_tokens' in record:
+            return {field: record.get(field) for field in ('input_tokens', 'output_tokens', 'total_tokens')}
+        # Earlier token counters used 0 for missing usage.
+        input_tokens = record.get('input_tokens') or None
+        output_tokens = record.get('output_tokens') or None
+        total_tokens = ((input_tokens or 0) + (output_tokens or 0)) or None
+        return {'input_tokens': input_tokens, 'output_tokens': output_tokens, 'total_tokens': total_tokens}
+
+    @staticmethod
+    def public_answer_token(token_id, record):
+        return {
+            'id': token_id,
+            **{key: value for key, value in record.items() if key != 'key_hash'},
+            **SecurityManager.answer_token_usage(record),
+            'failures': record['requests'] - record['successes'],
+        }
+
+    def list_answer_tokens(self):
+        return [self.public_answer_token(token_id, record) for token_id, record in self.answer_tokens.items()]
+
+    def find_answer_token(self, token, *, active_only=True):
+        if not isinstance(token, str) or not re.fullmatch(r'[!-~]{16,256}', token):
+            return None
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        for token_id, record in self.answer_tokens.items():
+            if secrets.compare_digest(record['key_hash'], digest) and (record['enabled'] or not active_only):
+                return token_id
+        return None
+
+    def _save_answer_tokens(self, tokens):
+        credentials = {**self.credentials, 'answer_tokens': tokens}
+        self._save(credentials)
+        self.credentials = credentials
+
+    def save_answer_token(self, updates, token_id=None, *, legacy=False):
+        """Create or edit a token. Return its plaintext only when setting a new secret."""
+        with self.lock:
+            tokens = self.answer_tokens.copy()
+            creating = token_id is None or (legacy and token_id not in tokens)
+            if creating:
+                token_id = token_id or secrets.token_hex(12)
+                record = self.new_answer_token('默认令牌' if legacy else '')
+            else:
+                record = tokens[token_id].copy()
+
+            if 'name' in updates or not record['name']:
+                name = updates.get('name')
+                if not isinstance(name, str) or not 1 <= len(name.strip()) <= 60 or not name.isprintable():
+                    raise ValueError('令牌名称需要 1 到 60 个字符')
+                record['name'] = name.strip()
+            if 'enabled' in updates:
+                if type(updates['enabled']) is not bool:
+                    raise ValueError('启用状态必须为布尔值')
+                record['enabled'] = updates['enabled']
+
+            secret = None
+            if creating or 'token' in updates:
+                secret = updates.get('token')
+                if secret in (None, '') and not legacy:
+                    secret = secrets.token_urlsafe(24)
+                self.validate_token(secret, 'answer')
+                if self.verify(secret):
+                    raise ValueError('请为管理密码和答题令牌设置不同的值')
+                existing_id = self.find_answer_token(secret, active_only=False)
+                if existing_id is not None and existing_id != token_id:
+                    raise ValueError('该令牌已被使用，请填写其他值')
+                record['key_hash'] = hashlib.sha256(secret.encode()).hexdigest()
+
+            tokens[token_id] = record
+            self._save_answer_tokens(tokens)
+            return self.public_answer_token(token_id, record), secret
+
+    def delete_answer_token(self, token_id):
+        with self.lock:
+            tokens = self.answer_tokens.copy()
+            del tokens[token_id]
+            self._save_answer_tokens(tokens)
+
+    def record_answer_usage(self, token_id, success, usage):
+        with self.lock:
+            tokens = self.answer_tokens.copy()
+            record = tokens.get(token_id)
+            if not record:
+                return
+            totals = self.answer_token_usage(record)
+            for field, key in (
+                ('input_tokens', 'prompt_tokens'), ('output_tokens', 'completion_tokens'), ('total_tokens', 'total_tokens'),
+            ):
+                count = usage.get(key)
+                if count is not None:
+                    totals[field] = (totals[field] or 0) + count
+            tokens[token_id] = {
+                **record,
+                **totals,
+                'last_used_at': datetime.now().astimezone().isoformat(timespec='seconds'),
+                'requests': record['requests'] + 1,
+                'successes': record['successes'] + int(success),
+            }
+            self._save_answer_tokens(tokens)
+
+    def verify(self, token, scope='admin'):
+        if scope == 'answer':
+            return self.find_answer_token(token) is not None
+        stored = self.credentials.get('key_hash')
+        if not stored or not isinstance(token, str) or not 1 <= len(token) <= 256 or not token.isprintable():
+            return False
+        if re.fullmatch(r'[0-9a-f]{64}', stored):
+            return secrets.compare_digest(hashlib.sha256(token.encode()).hexdigest(), stored)
+        return check_password_hash(stored, token)
+
+    def setup(self, token):
+        with self.lock:
+            if not self.setup_required:
+                raise ValueError('已经设置过管理密码，请直接登录')
+            self.change_token(token, 'admin')
+            self.legacy_generated = False
+
+    def change_token(self, token, scope, current_token=None):
+        self.validate_token(token, scope)
+        with self.lock:
+            if current_token is not None and not self.verify(current_token):
+                raise ValueError('当前管理密码不正确')
+            if scope == 'answer':
+                self.save_answer_token({'token': token}, DEFAULT_ANSWER_TOKEN_ID, legacy=True)
+                return
+            if self.find_answer_token(token, active_only=False) is not None:
+                raise ValueError('请为管理密码和答题令牌设置不同的值')
+            credentials = self.credentials.copy()
+            credentials.pop('legacy_generated', None)
+            credentials['key_hash'] = generate_password_hash(token)
+            self._save(credentials)
+            self.credentials = credentials
+            self.legacy_generated = False
+
+    def authenticate(self, token, scope):
+        address = (scope, request.remote_addr)
+        now = time.monotonic()
+        with self.lock:
+            if len(self.failed_attempts) >= 4096:
+                self.failed_attempts = {
+                    key: entry for key, entry in self.failed_attempts.items() if entry[1] > now
+                }
+                if len(self.failed_attempts) >= 4096 and address not in self.failed_attempts:
+                    self.failed_attempts.pop(next(iter(self.failed_attempts)))
+            failed, expires = self.failed_attempts.get(address, (0, 0))
+            if now >= expires:
+                failed, expires = 0, now + RATE_LIMIT_WINDOW
+            if failed >= RATE_LIMIT_ATTEMPTS:
+                return {"error": "验证失败次数过多，请稍后重试", "code": "RATE_LIMITED"}, HTTP_TOO_MANY_REQUESTS
+            token_id = self.find_answer_token(token) if scope == 'answer' else None
+            verified = token_id is not None if scope == 'answer' else self.verify(token)
+            if verified:
+                self.failed_attempts.pop(address, None)
+                if token_id is not None:
+                    g.answer_token_id = token_id
+                return None
+            if token:
+                self.failed_attempts[address] = (failed + 1, expires)
+
+        if not token:
+            message = '请输入管理密码' if scope == 'admin' else '缺少答题令牌'
+            return {"error": message, "code": "MISSING_KEY"}, HTTP_UNAUTHORIZED
+        message = '管理密码不正确' if scope == 'admin' else '答题令牌无效'
+        return {"error": message, "code": "INVALID_KEY"}, HTTP_FORBIDDEN
+
+
 security_manager = SecurityManager()
 
-def require_auth(f):
-    """装饰器：要求API密钥认证"""
-    @wraps(f)
-    def decorated_function(*args, **kwargs):
-        # 获取客户端IP
-        client_ip = request.headers.get('X-Forwarded-For', request.remote_addr)
-        if ',' in client_ip:
-            client_ip = client_ip.split(',')[0].strip()
-        
-        # 检查限流
-        allowed, message = security_manager.check_rate_limit(client_ip)
-        if not allowed:
-            return jsonify({"error": message, "code": "RATE_LIMITED"}), 429
-        
-        # 从请求头或查询参数获取密钥
-        api_key = request.headers.get('X-API-Key') or request.args.get('api_key')
-        
-        if not api_key:
-            security_manager.record_failed_attempt(client_ip)
-            return jsonify({"error": "缺少API密钥", "code": "MISSING_KEY"}), 401
-        
-        # 验证密钥
-        if not security_manager.verify_key(api_key):
-            security_manager.record_failed_attempt(client_ip)
-            return jsonify({"error": "API密钥无效", "code": "INVALID_KEY"}), 403
-        
-        # 认证成功，清除失败记录
-        security_manager.clear_failed_attempts(client_ip)
-        
-        return f(*args, **kwargs)
-    return decorated_function
 
-# ==================== 安全认证系统结束 ====================
+def get_request_token(scope='admin'):
+    scheme, _, token = request.headers.get('Authorization', '').partition(' ')
+    if scheme.lower() == 'bearer' and token:
+        return token
+    if scope == 'admin' and scheme.lower() == 'basic':
+        credentials = request.authorization
+        if credentials and credentials.username == 'admin':
+            return credentials.password or ''
+    return request.headers.get('X-API-Key', '')
+
+
+def setup_is_local():
+    """Only the dashboard on this machine can claim an unconfigured instance."""
+    try:
+        if request.headers.get('X-Forwarded-For') or not ip_address(request.remote_addr).is_loopback:
+            return False
+        host = urlsplit(f'//{request.host}').hostname
+        if host != 'localhost' and not ip_address(host).is_loopback:
+            return False
+        origin = request.headers.get('Origin')
+        return not origin or urlsplit(origin).netloc.lower() == request.host.lower()
+    except (TypeError, ValueError):
+        return False
+
+
+def require_auth(handler=None, *, scope='admin'):
+    def decorate(func):
+        @wraps(func)
+        def authenticated(*args, **kwargs):
+            if scope == 'answer' and not security_manager.answer_tokens:
+                return jsonify(success=False, error='请先在网页端设置答题令牌', code='ANSWER_AUTH_REQUIRED'), HTTP_SERVICE_UNAVAILABLE
+            failure = security_manager.authenticate(get_request_token(scope), scope)
+            if failure:
+                body, status = failure
+                return jsonify(success=False, **body), status
+            return func(*args, **kwargs)
+        return authenticated
+    return decorate(handler) if handler is not None else decorate
+
 
 app = Flask(__name__)
-CORS(app)
+app.config['MAX_CONTENT_LENGTH'] = MAX_ANSWER_BODY
+CORS(app, resources={r'/api/answer': {'origins': '*'}})
+
+
+@app.after_request
+def prevent_api_caching(response):
+    if request.path.startswith('/api/') and request.path != '/api/health':
+        response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+@app.after_request
+def record_answer_token_usage(response):
+    token_id = g.get('answer_token_id')
+    if token_id is not None:
+        try:
+            security_manager.record_answer_usage(
+                token_id, 200 <= response.status_code < 300, g.get('answer_usage', {}),
+            )
+        except OSError:
+            logger.exception('无法保存答题令牌统计')
+    return response
+
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    return jsonify(success=False, error='请求超过 48 MiB，请减少图片大小'), 413
+
 
 # 题型映射
 QUESTION_TYPES = {
@@ -1678,195 +1774,139 @@ class AnswerProcessor:
         return cleaned if cleaned else raw_answer
 
 
-def download_image_as_base64(image_url: str, http_client=None) -> Optional[str]:
-    """下载图片并转换为 base64 data URI。"""
+IMAGE_URL_PATTERN = re.compile(
+    r'https?://[^\s<>"\x27\u3000-\u9fff\uff00-\uffef]+?\.(?:jpe?g|png|gif|webp|bmp|svg)'
+    r'(?:\?[^\s<>"\x27\u3000-\u9fff\uff00-\uffef]*)?(?=$|[^a-zA-Z0-9])', re.IGNORECASE
+)
+IMAGE_MARKER = re.compile(r'\[图片([1-9]\d{0,7})\]')
+IMAGE_DATA_HEADER = re.compile(r'data:image/(?:png|jpeg|jpg|gif|webp)(?:;[^,;]+)*;base64', re.IGNORECASE)
+
+
+def normalize_image_source(source: str) -> str:
+    """Keep signed URLs intact and correct the MIME type of OCS image data."""
+    if not isinstance(source, str):
+        raise ValueError('images 中的图片必须是 URL 或 Base64 图片')
+    source = source.strip()
+    if source.startswith('data:'):
+        header, _, encoded = source.partition(',')
+        if not IMAGE_DATA_HEADER.fullmatch(header) or not encoded:
+            raise ValueError('图片必须是 PNG、JPEG、GIF 或 WebP')
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+        except ValueError as error:
+            raise ValueError('无效的 Base64 图片') from error
+
+        if raw.startswith(b'\x89PNG\r\n\x1a\n'):
+            media_type = 'png'
+        elif raw.startswith(b'\xff\xd8\xff'):
+            media_type = 'jpeg'
+        elif raw.startswith((b'GIF87a', b'GIF89a')):
+            media_type = 'gif'
+        elif raw.startswith(b'RIFF') and raw[8:12] == b'WEBP':
+            media_type = 'webp'
+        else:
+            raise ValueError('图片必须是 PNG、JPEG、GIF 或 WebP')
+        return f'data:image/{media_type};base64,{encoded}'
+
+    parsed = http_url(source)
+    if not parsed:
+        raise ValueError('图片地址必须使用 HTTP 或 HTTPS')
+    host = parsed.hostname.rstrip('.')
+    if host == 'localhost' or host.endswith('.localhost'):
+        raise ValueError('图片 URL 必须可由模型服务访问')
     try:
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            'Referer': 'https://mooc1.chaoxing.com/',
-            'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
-            'Accept-Encoding': 'gzip, deflate, br',
-            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-            'Connection': 'keep-alive',
-            'Sec-Fetch-Dest': 'image',
-            'Sec-Fetch-Mode': 'no-cors',
-            'Sec-Fetch-Site': 'cross-site',
-        }
-
-        if http_client is not None:
-            logger.info(f"📥 下载图片: {image_url}")
-            response = http_client.get(image_url, headers=headers)
-            response.raise_for_status()
-        else:
-            with create_http_client(timeout=min(TIMEOUT, 30.0), follow_redirects=True) as client:
-                logger.info(f"📥 下载图片: {image_url}")
-                response = client.get(image_url, headers=headers)
-                response.raise_for_status()
-
-        image_data = response.content
-        content_type = response.headers.get('Content-Type', 'image/jpeg')
-        if 'image/' not in content_type:
-            content_type = 'image/jpeg'
-
-        base64_data = base64.b64encode(image_data).decode('utf-8')
-        data_uri = f"data:{content_type};base64,{base64_data}"
-        logger.info(f"✅ 图片下载成功，大小: {len(image_data)} bytes")
-        return data_uri
-    except Exception as e:
-        logger.error(f"❌ 图片下载失败: {image_url}")
-        logger.error(f"   错误: {str(e)}")
-        return None
+        address = ip_address(host)
+    except ValueError:
+        pass
+    else:
+        if not address.is_global:
+            raise ValueError('图片 URL 必须可由模型服务访问')
+    return source
 
 
-def build_multimodal_messages(
-    prompt: str,
-    provider_name: str,
-    image_urls: Optional[List[str]] = None,
-    image_items: Optional[List[Dict[str, str]]] = None,
-    include_labels: bool = True,
-    http_client=None
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]], bool]:
-    """
-    构建模型消息。
+def collect_question_images(question, options, images, suggestion_title, suggestion_options):
+    """Read OCS 5.x markers while keeping the original text for answer matching."""
+    sources = [normalize_image_source(source) for source in images]
+    markers = {f'[图片{index}]': source for index, source in enumerate(sources, 1)}
+    prompt_question = suggestion_title.strip() if sources and suggestion_title.strip() else question
+    suggested_options = [item.strip() for item in suggestion_options.splitlines()]
+    prompt_options = suggested_options if sources and len(suggested_options) == len(options) else options
 
-    返回:
-        (messages, base64_images, used_images)
-    """
-    image_urls = image_urls or []
-    image_items = image_items or []
-    use_images = bool(image_urls)
-
-    base64_images = []
-    if use_images:
-        image_sources = image_items or [
-            {"url": img_url, "label": f"Image {i + 1}"}
-            for i, img_url in enumerate(image_urls)
-        ]
-        logger.info(f"🔄 开始下载 {len(image_sources)} 张图片...")
-        for i, image_item in enumerate(image_sources, 1):
-            img_url = image_item.get("url", "")
-            base64_data = download_image_as_base64(img_url, http_client=http_client)
-            if base64_data:
-                base64_images.append({
-                    "sequence": i,
-                    "label": image_item.get("label") or f"Image {i}",
-                    "url": img_url,
-                    "data": base64_data
-                })
+    def collect(text, label, is_option=False):
+        for match in re.finditer(f'{IMAGE_MARKER.pattern}|{IMAGE_URL_PATTERN.pattern}', text, re.IGNORECASE):
+            marker = match.group()
+            if marker.startswith('[图片'):
+                if marker not in markers:
+                    continue
+                source = markers[marker]
             else:
-                logger.warning(f"⚠️  跳过无法下载的图片: {img_url}")
+                parsed = http_url(marker)
+                path = parsed.path.lower() if parsed else ''
+                if any(part in path for part in ('/icon/', '/icons/', 'video.png', 'audio.png', 'play.png', 'pause.png')):
+                    continue
+                source = normalize_image_source(marker)
+            yield {"url": source, "marker": marker, "label": label, "is_option": is_option}
 
-        if not base64_images:
-            logger.warning("⚠️  所有图片下载失败，将使用纯文本模式")
-            use_images = False
-        else:
-            logger.info(f"✅ 成功下载 {len(base64_images)}/{len(image_sources)} 张图片")
+    items = list(collect(prompt_question, '题干图片'))
+    for index, option in enumerate(prompt_options):
+        items.extend(collect(option, f'选项 {chr(65 + index)}', is_option=True))
 
-    system_content = (
-        "你是一个专业、严谨的答题助手。你必须根据题目、图片和选项给出准确的答案，"
-        "严格按照要求的格式输出，不要有任何多余的内容。"
-        if use_images else
-        "你是一个专业、严谨的答题助手。你必须根据题目和选项给出准确的答案，"
-        "严格按照要求的格式输出，不要有任何多余的内容。"
-    )
+    seen = {item['url'] for item in items}
+    for index, source in enumerate(sources, 1):
+        if source not in seen:
+            items.append({"url": source, "label": f'图片 {index}', "is_option": False})
+            seen.add(source)
 
-    if use_images:
-        user_content = []
-        image_occurrences = [image_item for image_item in base64_images if image_item.get("url")]
-        downloads_complete = len(base64_images) == len(image_items or image_urls)
-        downloaded_counts = Counter(image_item["url"] for image_item in image_occurrences)
-        prompt_counts = Counter()
-        for image_url in downloaded_counts:
-            prompt_counts[image_url] = prompt.count(image_url)
+    return prompt_question, prompt_options, items
 
-        can_interleave = (
-            downloads_complete
-            and
-            bool(image_occurrences)
-            and all(prompt_counts[url] >= count for url, count in downloaded_counts.items())
-        )
 
-        if can_interleave:
-            logger.info("📝 使用图文混排模式")
-            ordered_urls = sorted(downloaded_counts.keys(), key=len, reverse=True)
-            url_pattern = '|'.join(re.escape(url) for url in ordered_urls)
-            remaining_occurrences = image_occurrences.copy()
-            cursor = 0
-
-            for match in re.finditer(url_pattern, prompt):
-                text_segment = prompt[cursor:match.start()]
-                if text_segment.strip():
-                    user_content.append({
-                        "type": "text",
-                        "text": text_segment.strip()
-                    })
-
-                matched_url = match.group(0)
-                image_index = next(
-                    (idx for idx, image_item in enumerate(remaining_occurrences) if image_item["url"] == matched_url),
-                    None
-                )
-                if image_index is None:
-                    can_interleave = False
-                    logger.warning("⚠️  图文混排匹配过程中丢失图片顺序，回退传统模式")
-                    break
-
-                image_item = remaining_occurrences.pop(image_index)
-                if include_labels:
-                    user_content.append({
-                        "type": "text",
-                        "text": f"[{image_item.get('label', 'Image')}]"
-                    })
-                user_content.append({
-                    "type": "image_url",
-                    "image_url": {"url": image_item["data"]}
-                })
-                cursor = match.end()
-
-            if can_interleave:
-                trailing_text = prompt[cursor:]
-                if trailing_text.strip():
-                    user_content.append({
-                        "type": "text",
-                        "text": trailing_text.strip()
-                    })
-                if remaining_occurrences:
-                    can_interleave = False
-                    logger.warning("⚠️  部分已下载图片未能插回原文位置，回退传统模式")
-        else:
-            if not downloads_complete:
-                logger.warning("⚠️  存在图片下载失败，无法完整构造图文混排，回退传统模式")
-            logger.info("📝 图文混排条件不足，使用传统模式(先图片后文本)")
-
-        if not can_interleave:
-            user_content = []
-            logger.info("📝 使用传统模式(先图片后文本)")
-            for i, image_item in enumerate(base64_images, 1):
-                if include_labels:
-                    user_content.append({
-                        "type": "text",
-                        "text": f"[{image_item.get('label') or f'Image {i}'}]"
-                    })
-                user_content.append({
-                    "type": "image_url",
-                    "image_url": {"url": image_item["data"]}
-                })
-            user_content.append({"type": "text", "text": prompt})
-
+def build_multimodal_messages(prompt: str, image_items=None):
+    """Build Chat Completions input from inline data or provider-readable URLs."""
+    if not image_items:
         return [
-            {"role": "system", "content": system_content},
-            {"role": "user", "content": user_content}
-        ], base64_images, True
+            {"role": "system", "content": "你是一个严谨的答题助手。根据题目和选项严格按要求输出。"},
+            {"role": "user", "content": prompt},
+        ]
+
+    content = []
+    markers = {item['marker']: item for item in image_items if item.get('marker')}
+    used_markers = set()
+    cursor = 0
+
+    def append_text(text):
+        if text.strip():
+            content.append({"type": "text", "text": text.strip()})
+
+    def append_image(item):
+        content.append({"type": "image_url", "image_url": {"url": item["url"]}})
+
+    if markers:
+        pattern = '|'.join(re.escape(marker) for marker in sorted(markers, key=len, reverse=True))
+        for match in re.finditer(pattern, prompt):
+            append_text(prompt[cursor:match.start()])
+            marker = match.group()
+            append_image(markers[marker])
+            used_markers.add(marker)
+            cursor = match.end()
+    append_text(prompt[cursor:])
+
+    for item in image_items:
+        if item.get('marker') not in used_markers:
+            append_text(item['label'])
+            append_image(item)
 
     return [
-        {"role": "system", "content": system_content},
-        {"role": "user", "content": prompt}
-    ], base64_images, False
+        {"role": "system", "content": "你是一个严谨的答题助手。根据题目、图片和选项严格按要求输出。"},
+        {"role": "user", "content": content},
+    ]
 
 
 def infer_provider_from_model(model_id: str, model_config: Optional[Dict[str, Any]] = None) -> str:
     """推断用于展示和计费的模型提供商。"""
     model_config = model_config or {}
+    protocol = model_config.get('api_protocol')
+    if protocol in (MODEL_API_ANTHROPIC, MODEL_API_GEMINI):
+        return NATIVE_MODEL_DEFAULTS[protocol][0]
     model_name = str(model_config.get('model_name', '')).lower()
     base_url = str(model_config.get('base_url', '')).lower()
     model_id_lower = str(model_id).lower()
@@ -1898,52 +1938,21 @@ def should_use_openai_responses(model_config: Dict[str, Any]) -> bool:
     )
 
 
-def build_responses_input(
-    prompt: str,
-    provider_name: str,
-    image_urls: Optional[List[str]] = None,
-    image_items: Optional[List[Dict[str, str]]] = None,
-    include_labels: bool = True,
-    http_client=None
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]], bool]:
-    """构建 OpenAI Responses API 所需的 input 结构。"""
-    messages, base64_images, used_images = build_multimodal_messages(
-        prompt,
-        provider_name=provider_name,
-        image_urls=image_urls,
-        image_items=image_items,
-        include_labels=include_labels,
-        http_client=http_client
-    )
-
-    responses_input = []
+def build_responses_input(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Convert messages to the Responses API content format."""
+    result = []
     for message in messages:
-        content = message.get("content")
+        content = message['content']
         if isinstance(content, str):
-            responses_input.append({
-                "role": message["role"],
-                "content": [{"type": "input_text", "text": content}]
-            })
-            continue
-
-        response_content = []
-        for item in content or []:
-            if item.get("type") == "text":
-                response_content.append({
-                    "type": "input_text",
-                    "text": item.get("text", "")
-                })
-            elif item.get("type") == "image_url":
-                response_content.append({
-                    "type": "input_image",
-                    "image_url": item.get("image_url", {}).get("url", "")
-                })
-        responses_input.append({
-            "role": message["role"],
-            "content": response_content
-        })
-
-    return responses_input, base64_images, used_images
+            parts = [{"type": "input_text", "text": content}]
+        else:
+            parts = [
+                {"type": "input_text", "text": item["text"]} if item["type"] == "text"
+                else {"type": "input_image", "image_url": item["image_url"]["url"], "detail": "auto"}
+                for item in content
+            ]
+        result.append({"role": message["role"], "content": parts})
+    return result
 
 
 def extract_reasoning_from_responses_api(response: Any) -> Optional[str]:
@@ -2107,213 +2116,340 @@ def extract_reasoning_from_chat_completions(response: Any) -> Optional[str]:
     return None
 
 
-def extract_usage_from_response(response: Any) -> Dict[str, int]:
-    """统一提取 Chat Completions / Responses API 的 usage 信息。"""
-    usage = getattr(response, 'usage', None)
-    if not usage:
-        return {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0}
+def parse_token_count(value):
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and re.fullmatch(r'[0-9]{1,18}', value.strip()):
+        return int(value)
+    return None
 
-    prompt_tokens = 0
-    completion_tokens = 0
-    total_tokens = 0
 
-    if hasattr(usage, 'prompt_tokens') or hasattr(usage, 'completion_tokens') or hasattr(usage, 'total_tokens'):
-        prompt_tokens = getattr(usage, 'prompt_tokens', 0) or 0
-        completion_tokens = getattr(usage, 'completion_tokens', 0) or 0
-        total_tokens = getattr(usage, 'total_tokens', 0) or 0
-    else:
-        input_tokens = getattr(usage, 'input_tokens', 0) or 0
-        output_tokens = getattr(usage, 'output_tokens', 0) or 0
-        total_tokens = getattr(usage, 'total_tokens', 0) or (input_tokens + output_tokens)
-        prompt_tokens = input_tokens
-        completion_tokens = output_tokens
+def usage_count(usage, *fields):
+    for field in fields:
+        value = usage.get(field) if isinstance(usage, dict) else getattr(usage, field, None)
+        count = parse_token_count(value)
+        if count is not None:
+            return count
+    return None
 
+
+def extract_usage_from_response(response: Any, *, responses=False) -> Dict[str, Optional[int]]:
+    """Read the protocol's token fields, preserving missing counts and the upstream total."""
+    usage = response.get('usage') if isinstance(response, dict) else getattr(response, 'usage', None)
+    input_fields = ('input_tokens', 'prompt_tokens') if responses else ('prompt_tokens', 'input_tokens')
+    output_fields = ('output_tokens', 'completion_tokens') if responses else ('completion_tokens', 'output_tokens')
+    return model_usage(
+        usage_count(usage, *input_fields), usage_count(usage, *output_fields), usage_count(usage, 'total_tokens'),
+    )
+
+
+class NativeModelError(RuntimeError):
+    def __init__(self, status_code, message):
+        self.status_code = status_code
+        super().__init__(message)
+
+
+def decode_model_response(response, api_key):
+    try:
+        data = response.json()
+    except ValueError:
+        raise NativeModelError(
+            response.status_code if not response.is_success else 502,
+            f'上游返回了无法解析的响应（HTTP {response.status_code}）',
+        ) from None
+    if not isinstance(data, dict):
+        raise NativeModelError(502, '上游没有返回预期的 JSON 对象')
+    if not response.is_success or data.get('error'):
+        error = data.get('error')
+        message = error.get('message') if isinstance(error, dict) else error
+        message = str(message or '上游拒绝了请求')
+        if api_key:
+            message = message.replace(api_key, '[已隐藏]')
+        message = re.sub(r'[A-Za-z0-9+/=_-]{96,}', '[数据已隐藏]', message)
+        status = response.status_code if not response.is_success else 502
+        raise NativeModelError(status, f'HTTP {status}：{message[:500]}')
+    return data
+
+
+def post_native_request(client, url, headers, payload):
+    response = client.post(url, headers=headers, json=payload)
+    return decode_model_response(response, headers.get('x-api-key') or headers.get('x-goog-api-key'))
+
+
+def model_usage(input_tokens=None, output_tokens=None, total_tokens=None):
+    if total_tokens is None and input_tokens is not None and output_tokens is not None:
+        total_tokens = input_tokens + output_tokens
     return {
-        'prompt_tokens': int(prompt_tokens),
-        'completion_tokens': int(completion_tokens),
-        'total_tokens': int(total_tokens)
+        'prompt_tokens': input_tokens,
+        'completion_tokens': output_tokens,
+        'total_tokens': total_tokens,
     }
 
 
-def build_reasoning_payload(model_config: Dict[str, Any], force_reasoning: bool = False) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[str, Any]]]:
-    """生成 reasoning 参数，兼容 Responses API 与旧参数透传。"""
-    if not (force_reasoning and model_config.get('supports_reasoning', False)):
-        return None, None
-
-    param_name = model_config.get('reasoning_param_name', 'reasoning_effort')
-    param_value = model_config.get('reasoning_param_value', 'medium')
-
-    if should_use_openai_responses(model_config):
-        effort = str(param_value or 'medium').strip().lower()
-        if effort == 'ultra':
-            effort = 'xhigh'
-        if effort not in {'minimal', 'low', 'medium', 'high', 'xhigh'}:
-            effort = 'medium'
-        logger.info(f"🧠 启用 OpenAI Responses 思考模式: reasoning.effort={effort}, summary=auto")
-        return {"effort": effort, "summary": "auto"}, None
-
-    logger.info(f"🧠 启用思考模式: {param_name}={param_value}")
-    return None, (param_name, param_value)
+def native_user_parts(messages):
+    content = messages[1]['content']
+    return [{"type": "text", "text": content}] if isinstance(content, str) else content
 
 
-init_error = custom_model_manager.get_runtime_summary().get('init_error')
+def split_image_data(url):
+    header, _, data = url.partition(',')
+    return header.removeprefix('data:').split(';', 1)[0], data
 
 
-def format_time(seconds: float) -> str:
-    """
-    格式化时间显示为易读格式
-    
-    Args:
-        seconds: 秒数
-    
-    Returns:
-        str: 格式化后的时间字符串
-             - 小于60秒："X.X秒"
-             - 大于等于60秒："X分Y.Y秒"
-    
-    Examples:
-        >>> format_time(45.5)
-        '45.5秒'
-        >>> format_time(125.3)
-        '2分5.3秒'
-    """
-    if seconds < 60:
-        return f"{seconds:.1f}秒"
+def claude_thinking(model_name, effort, limit):
+    version = re.match(r'^claude-(?:opus|sonnet|haiku)-(\d+)(?:[.-](\d{1,2})(?=-|$))?', model_name.lower())
+    legacy = model_name.lower().startswith(('claude-3-7-', 'claude-3.7-', 'claude-4-opus', 'claude-4-sonnet'))
+    legacy = legacy or bool(version and version[1] == '4' and int(version[2] or 0) < 6)
+    if legacy or effort.isdecimal():
+        budget = int(effort) if effort.isdecimal() else min(
+            {'low': 1024, 'high': 4096}.get(effort, 2048), limit - 1,
+        )
+        if not 1024 <= budget < limit:
+            raise NativeModelError(400, 'Claude 的思考预算至少为 1024，且需要低于输出上限')
+        return {'thinking': {'type': 'enabled', 'budget_tokens': budget}}
+
+    result = {'thinking': {'type': 'adaptive', 'display': 'summarized'}}
+    if effort in {'low', 'medium', 'high', 'xhigh', 'max'}:
+        result['output_config'] = {'effort': effort}
+    return result
+
+
+def anthropic_api_root(base_url):
+    base = base_url.rstrip('/')
+    for endpoint in ('/messages', '/models'):
+        if base.endswith(endpoint):
+            return base.removesuffix(endpoint)
+    return base if base.endswith('/v1') else base + '/v1'
+
+
+def anthropic_headers(base_url, api_key):
+    official_host = urlsplit(base_url).hostname == 'api.anthropic.com'
+    headers = {'anthropic-version': '2026-10-21' if official_host else '2023-06-01'}
+    if api_key:
+        headers['x-api-key'] = api_key
+    return headers
+
+
+def request_claude(client, model, messages, requested_reasoning):
+    base = anthropic_api_root(model['base_url'])
+    headers = anthropic_headers(base, model['api_key'])
+    content = []
+    for part in native_user_parts(messages):
+        if part['type'] == 'text':
+            content.append(part)
+            continue
+        url = part['image_url']['url']
+        if url.startswith('data:'):
+            media_type, data = split_image_data(url)
+            source = {'type': 'base64', 'media_type': media_type, 'data': data}
+        else:
+            source = {'type': 'url', 'url': url}
+        content.append({'type': 'image', 'source': source})
+
+    limit = model.get('max_tokens') or (8192 if requested_reasoning else 4096)
+    payload = {
+        'model': model['model_name'],
+        'system': messages[0]['content'],
+        'messages': [{'role': 'user', 'content': content}],
+        'max_tokens': limit,
+    }
+    if requested_reasoning:
+        effort = str(model.get('reasoning_param_value', '')).strip().lower()
+        payload.update(claude_thinking(model['model_name'], effort, limit))
+
+    response = post_native_request(client, base + '/messages', headers, payload)
+    text_parts = []
+    thoughts = []
+    thinking_used = requested_reasoning
+    for block in response.get('content') or []:
+        if block.get('type') == 'text' and block.get('text'):
+            text_parts.append(block['text'])
+        elif block.get('type') in {'thinking', 'redacted_thinking'}:
+            thinking_used = True
+            if block.get('thinking'):
+                thoughts.append(block['thinking'])
+    usage = response.get('usage') or {}
+    input_tokens = usage_count(usage, 'input_tokens')
+    if input_tokens is not None:
+        input_tokens += (usage_count(usage, 'cache_creation_input_tokens') or 0) + (usage_count(usage, 'cache_read_input_tokens') or 0)
+    output_tokens = usage_count(usage, 'output_tokens')
+    return (
+        '\n'.join(thoughts) or None, '\n'.join(text_parts).strip(),
+        model_usage(input_tokens, output_tokens), thinking_used,
+    )
+
+
+def gemini_api_root(base_url):
+    base = urlsplit(base_url)
+    path = re.sub(r'/models(?:/[^/]+)?$', '', base.path.rstrip('/'))
+    if not re.search(r'/v\d+(?:alpha|beta)?\d*$', path):
+        path += '/v1beta'
+    return urlunsplit(base._replace(path=path))
+
+
+def gemini_endpoint(base_url, model_name):
+    model_id = model_name.removeprefix('models/')
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', model_id):
+        raise NativeModelError(400, 'Gemini 模型标识格式无效')
+    return f'{gemini_api_root(base_url)}/models/{model_id}:generateContent'
+
+
+def gemini_thinking(model_name, effort):
+    config = {'includeThoughts': True}
+    if effort.isdecimal():
+        config['thinkingBudget'] = int(effort)
+    elif model_name.removeprefix('models/').startswith('gemini-2.5'):
+        budget = {'minimal': 512, 'low': 1024, 'medium': 2048, 'high': 4096}.get(effort)
+        if budget:
+            config['thinkingBudget'] = budget
+    elif effort in {'minimal', 'low', 'medium', 'high', 'xhigh'}:
+        config['thinkingLevel'] = effort.upper()
+    return config
+
+
+def request_gemini(client, model, messages, requested_reasoning):
+    parts = []
+    for part in native_user_parts(messages):
+        if part['type'] == 'text':
+            parts.append({'text': part['text']})
+            continue
+        url = part['image_url']['url']
+        if url.startswith('data:'):
+            media_type, data = split_image_data(url)
+            parts.append({'inlineData': {'mimeType': media_type, 'data': data}})
+        else:
+            media_type, _ = mimetypes.guess_type(urlsplit(url).path)
+            file_data = {'fileUri': url}
+            if media_type and media_type.startswith('image/'):
+                file_data['mimeType'] = media_type
+            parts.append({'fileData': file_data})
+    payload = {
+        'systemInstruction': {'parts': [{'text': messages[0]['content']}]},
+        'contents': [{'role': 'user', 'parts': parts}],
+    }
+    generation = {}
+    if model.get('max_tokens'):
+        generation['maxOutputTokens'] = model['max_tokens']
+    if requested_reasoning:
+        effort = str(model.get('reasoning_param_value', '')).strip().lower()
+        generation['thinkingConfig'] = gemini_thinking(model['model_name'], effort)
+    if generation:
+        payload['generationConfig'] = generation
+
+    endpoint = gemini_endpoint(model['base_url'], model['model_name'])
+    headers = {'x-goog-api-key': model['api_key']} if model['api_key'] else {}
+    response = post_native_request(client, endpoint, headers, payload)
+    candidates = response.get('candidates') or []
+    candidate = candidates[0] if candidates else {}
+    text_parts = []
+    thoughts = []
+    for part in (candidate.get('content') or {}).get('parts') or []:
+        text = part.get('text')
+        if text:
+            (thoughts if part.get('thought') else text_parts).append(text)
+    if not text_parts:
+        reason = (response.get('promptFeedback') or {}).get('blockReason') or candidate.get('finishReason')
+        if reason:
+            raise NativeModelError(400, f'Gemini 未返回答案（{reason}）')
+
+    usage = response.get('usageMetadata') or {}
+    input_tokens = usage_count(usage, 'promptTokenCount')
+    thinking_tokens = usage_count(usage, 'thoughtsTokenCount') or 0
+    output_tokens = usage_count(usage, 'candidatesTokenCount')
+    if output_tokens is not None:
+        output_tokens += thinking_tokens
+    total = usage_count(usage, 'totalTokenCount')
+    thinking_used = bool(requested_reasoning or thoughts or thinking_tokens)
+    return (
+        '\n'.join(thoughts) or None, '\n'.join(text_parts).strip(),
+        model_usage(input_tokens, output_tokens, total), thinking_used,
+    )
+
+
+def request_model(model, prompt, image_items=None, force_reasoning=False, timeout=None):
+    messages = build_multimodal_messages(prompt, image_items)
+    requested_reasoning = force_reasoning and model.get('supports_reasoning', False)
+    protocol = model.get('api_protocol', MODEL_API_COMPAT_OPENAI)
+    logger.debug("模型输入 %s: %s", model['model_name'], summarize_messages_for_trace(messages))
+    if protocol in (MODEL_API_ANTHROPIC, MODEL_API_GEMINI):
+        native_request = request_claude if protocol == MODEL_API_ANTHROPIC else request_gemini
+        with create_http_client(timeout=timeout, follow_redirects=False) as http_client:
+            return native_request(http_client, model, messages, requested_reasoning)
+
+    use_responses = should_use_openai_responses(model)
+    base = http_url(model['base_url'])
+    host = base.hostname if base else ''
+    params = {"model": model['model_name']}
+    limit = model.get('max_tokens')
+    effort = model.get('reasoning_param_value', REASONING_EFFORT)
+    if use_responses:
+        params["input"] = build_responses_input(messages)
+        if limit:
+            params["max_output_tokens"] = limit
+        if requested_reasoning:
+            effort = str(effort).lower()
+            if effort in {'ultra', 'max'}:
+                effort = 'xhigh'
+            if effort not in {'minimal', 'low', 'medium', 'high', 'xhigh'}:
+                effort = 'medium'
+            params["reasoning"] = {"effort": effort}
+        elif host == 'api.deepseek.com':
+            params["reasoning"] = {"effort": "none"}
     else:
-        minutes = int(seconds // 60)
-        secs = seconds % 60
-        return f"{minutes}分{secs:.1f}秒"
+        params.update(messages=messages, stream=False)
+        if limit:
+            limit_key = 'max_completion_tokens' if host == 'api.openai.com' else 'max_tokens'
+            params[limit_key] = limit
+        if host == 'api.deepseek.com':
+            params["extra_body"] = {"thinking": {"type": "enabled" if requested_reasoning else "disabled"}}
+            if requested_reasoning:
+                effort = str(effort).lower()
+                params["reasoning_effort"] = effort if effort in {'low', 'high', 'max'} else 'high'
+        elif requested_reasoning:
+            param_name = model.get('reasoning_param_name', 'reasoning_effort')
+            if param_name not in {'temperature', 'top_p', 'model', 'messages', 'stream', 'max_tokens', 'max_completion_tokens'}:
+                params["extra_body"] = {param_name: effort}
+
+    with create_http_client(timeout=timeout, follow_redirects=False) as http_client:
+        api_key = model['api_key']
+        if not api_key:
+            params['extra_headers'] = {'Authorization': Omit()}
+        client = OpenAI(api_key=api_key or 'unused', base_url=model['base_url'], http_client=http_client, max_retries=0)
+        if use_responses:
+            response = client.responses.create(**params)
+            reasoning = extract_reasoning_from_responses_api(response)
+            answer = extract_text_from_responses_api(response)
+        else:
+            response = client.chat.completions.create(**params)
+            reasoning = extract_reasoning_from_chat_completions(response)
+            answer = extract_text_from_chat_completions(response)
+
+    return reasoning, answer, extract_usage_from_response(response, responses=use_responses), bool(reasoning or requested_reasoning)
 
 
-def _call_custom_model(model_id: str, prompt: str, image_urls: List[str] = None, 
-                       force_reasoning: bool = False,
-                       image_items: List[Dict[str, str]] = None) -> Tuple[Optional[str], Optional[str], Optional[Dict[str, int]], bool]:
-    """
-    调用自定义模型
-    
-    Args:
-        model_id: 自定义模型ID
-        prompt: 提示词
-        image_urls: 图片URL列表
-        force_reasoning: 是否强制启用思考模式
-        image_items: 带标签的图片列表，用于把选项图片和A/B/C/D绑定
-    
-    Returns:
-        (推理过程, 最终答案, token使用量, 是否实际启用思考)
-    """
+def _call_custom_model(model_id: str, prompt: str, image_urls: List[str] = None,
+                       force_reasoning: bool = False, image_items: List[Dict[str, str]] = None):
     model = custom_model_manager.get_model(model_id)
-    if not model:
-        logger.error(f"自定义模型不存在: {model_id}")
+    if not model_is_available(model):
         return None, None, None, False
-    
-    try:
-        inferred_provider = infer_provider_from_model(model_id, model)
-        provider_name = inferred_provider if inferred_provider in {PROVIDER_DOUBAO, PROVIDER_DEEPSEEK} else str(model.get('provider', '') or inferred_provider or PROVIDER_DEEPSEEK)
-        multimodal_urls = image_urls if model.get('is_multimodal', False) else None
-        max_attempts = max(1, int(MAX_RETRIES) + 1)
-        last_error = None
-        reasoning_payload, legacy_reasoning = build_reasoning_payload(model, force_reasoning)
-        reasoning_requested = bool(reasoning_payload or legacy_reasoning)
-        use_responses_api = should_use_openai_responses(model)
 
-        with create_http_client(timeout=TIMEOUT, follow_redirects=True) as http_client:
-            input_content = None
-            messages = None
-            if use_responses_api:
-                input_content, _, _ = build_responses_input(
-                    prompt,
-                    provider_name=provider_name,
-                    image_urls=multimodal_urls,
-                    image_items=image_items,
-                    include_labels=True,
-                    http_client=http_client
-                )
-            else:
-                messages, _, _ = build_multimodal_messages(
-                    prompt,
-                    provider_name=provider_name,
-                    image_urls=multimodal_urls,
-                    image_items=image_items,
-                    include_labels=True,
-                    http_client=http_client
-                )
+    images = (image_items or [{"url": url, "label": "题目图片"} for url in (image_urls or [])]) if model.get('is_multimodal') else None
+    max_attempts = max(1, MAX_RETRIES + 1)
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return request_model(model, prompt, images, force_reasoning)
+        except Exception as error:
+            message = str(error)
+            if model.get('api_key'):
+                message = message.replace(model['api_key'], '[已隐藏]')
+            logger.warning("模型 %s 调用失败（%s/%s）: %s", model_id, attempt, max_attempts, message[:1500])
+            status = getattr(error, 'status_code', None)
+            if status not in (None, 408, 429) and status < 500:
+                break
+            if attempt < max_attempts:
+                time.sleep(1)
 
-            for attempt in range(1, max_attempts + 1):
-                try:
-                    client = OpenAI(
-                        api_key=model['api_key'],
-                        base_url=model['base_url'],
-                        http_client=http_client,
-                        max_retries=1
-                    )
-                
-                    if use_responses_api:
-                        request_params = {
-                            "model": model['model_name'],
-                            "input": input_content,
-                            "max_output_tokens": model.get('max_tokens', 2000)
-                        }
-
-                        temperature = model.get('temperature', 0.1)
-                        top_p = model.get('top_p', 0.95)
-                        if temperature is not None:
-                            request_params["temperature"] = temperature
-                        if top_p is not None:
-                            request_params["top_p"] = top_p
-
-                        if reasoning_payload:
-                            request_params["reasoning"] = reasoning_payload
-                        elif legacy_reasoning:
-                            request_params[legacy_reasoning[0]] = legacy_reasoning[1]
-
-                        logger.info(
-                            f"🧠 使用 Responses API 调用模型: {model.get('model_name')} "
-                            f"(多模态={'是' if bool(multimodal_urls) else '否'}, 思考={'是' if reasoning_requested else '否'}, 重试 {attempt}/{max_attempts})"
-                        )
-                        logger.info(f"📝 Prompt预览[{model_id}]: {prompt[:1200]}")
-                        logger.info(f"🧾 Responses输入预览[{model_id}]: {json.dumps(input_content, ensure_ascii=False)[:2000]}")
-                        response = client.responses.create(**request_params)
-                        reasoning_content = extract_reasoning_from_responses_api(response)
-                        answer = extract_text_from_responses_api(response)
-                        usage_info = extract_usage_from_response(response)
-                        return reasoning_content, answer, usage_info, reasoning_requested
-
-                    request_params = {
-                        "model": model['model_name'],
-                        "messages": messages,
-                        "temperature": model.get('temperature', 0.1),
-                        "max_tokens": model.get('max_tokens', 2000),
-                        "top_p": model.get('top_p', 0.95),
-                        "stream": False
-                    }
-
-                    if legacy_reasoning:
-                        request_params[legacy_reasoning[0]] = legacy_reasoning[1]
-
-                    logger.info(
-                        f"🧠 使用 Chat Completions 调用模型: {model.get('model_name')} "
-                        f"(多模态={'是' if bool(multimodal_urls) else '否'}, 思考={'是' if reasoning_requested else '否'}, 重试 {attempt}/{max_attempts})"
-                    )
-                    logger.info(f"📝 Prompt预览[{model_id}]: {prompt[:1200]}")
-                    logger.info(f"🧾 Messages预览[{model_id}]: {json.dumps(summarize_messages_for_trace(messages), ensure_ascii=False)[:2000]}")
-                    response = client.chat.completions.create(**request_params)
-                
-                    reasoning_content = extract_reasoning_from_chat_completions(response)
-                    answer = extract_text_from_chat_completions(response)
-                    usage_info = extract_usage_from_response(response)
-                    return reasoning_content, answer, usage_info, reasoning_requested
-                except Exception as attempt_error:
-                    last_error = attempt_error
-                    logger.warning(f"⚠️  模型调用尝试失败[{model_id} {attempt}/{max_attempts}]: {str(attempt_error)}")
-                    if attempt < max_attempts:
-                        time.sleep(1)
-
-        logger.error(f"调用自定义模型失败: {model_id}, 错误: {str(last_error)}")
-        return None, None, None, False
-        
-    except Exception as e:
-        logger.error(f"调用自定义模型失败: {model_id}, 错误: {str(e)}")
-        return None, None, None, False
+    return None, None, None, False
 
 
 def check_and_fix_csv_header(csv_file: str, correct_headers: List[str]) -> bool:
@@ -2399,7 +2535,8 @@ def check_and_fix_csv_header(csv_file: str, correct_headers: List[str]) -> bool:
 def save_to_csv(question: str, options: List[str], q_type: str, raw_answer: str, 
                 reasoning: Optional[str], processed_answer: str, ai_time: float, 
                 total_time: float, model_name: str, reasoning_used: bool,
-                prompt_tokens: int = 0, completion_tokens: int = 0, provider: str = ''):
+                prompt_tokens: Optional[int] = None, completion_tokens: Optional[int] = None,
+                provider: str = '', total_tokens: Optional[int] = None):
     """
     保存答题记录到CSV文件
     
@@ -2452,22 +2589,10 @@ def save_to_csv(question: str, options: List[str], q_type: str, raw_answer: str,
             # DeepSeek: 输入缓存命中0.2元/百万tokens，缓存未命中2元/百万tokens，输出3元/百万tokens
             # 豆包-Seed-1.6: 推理输入0.8元/百万tokens，推理输出2元/百万tokens
             # 注意：这里假设缓存未命中（实际应该根据缓存状态判断）
-            cost = 0.0
-            if provider.lower() == 'deepseek':
-                # DeepSeek价格（假设缓存未命中）
-                input_cost = (prompt_tokens / 1000000) * 2.0  # 2元/百万tokens
-                output_cost = (completion_tokens / 1000000) * 3.0  # 3元/百万tokens
-                cost = input_cost + output_cost
-            elif provider.lower() == 'doubao':
-                # 豆包-Seed-1.6 官方价格
-                input_cost = (prompt_tokens / 1000000) * 0.8  # 0.8元/百万tokens
-                output_cost = (completion_tokens / 1000000) * 2.0  # 2元/百万tokens
-                cost = input_cost + output_cost
-            else:
-                # 其他提供商价格未知，不做错误估算
-                cost = 0.0
-            
-            total_tokens = prompt_tokens + completion_tokens
+            cost = ''
+            pricing = {'deepseek': (2.0, 3.0), 'doubao': (0.8, 2.0)}.get((provider or '').lower())
+            if pricing and prompt_tokens is not None and completion_tokens is not None:
+                cost = f"{(prompt_tokens * pricing[0] + completion_tokens * pricing[1]) / 1000000:.6f}"
             
             # 写入数据行（所有字段都会被正确转义）
             row = [
@@ -2482,10 +2607,10 @@ def save_to_csv(question: str, options: List[str], q_type: str, raw_answer: str,
                 f"{total_time:.2f}",
                 model_name,
                 '是' if reasoning_used else '否',
-                str(prompt_tokens),
-                str(completion_tokens),
-                str(total_tokens),
-                f"{cost:.6f}",
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+                cost,
                 provider.upper() if provider else ''
             ]
             
@@ -2498,6 +2623,7 @@ def save_to_csv(question: str, options: List[str], q_type: str, raw_answer: str,
 
 
 @app.route('/api/answer', methods=['POST'])
+@require_auth(scope='answer')
 def answer_question():
     """
     核心答题API接口
@@ -2542,201 +2668,74 @@ def answer_question():
     start_time = time.time()
     request_id = datetime.now().strftime('%Y%m%d%H%M%S%f')
     
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(success=False, error='需要 JSON 请求对象'), 400
+
+    question = data.get('question')
+    if not isinstance(question, str) or not question.strip():
+        return jsonify(success=False, error='题目不能为空'), 400
+    question = question.strip()
+
+    question_type = data.get('type', 'single')
+    if isinstance(question_type, str):
+        question_type = question_type.strip().lower()
+        if question_type.isdigit() and len(question_type) < 8:
+            question_type = int(question_type)
+    if type(question_type) is int:
+        q_type = QUESTION_TYPES.get(question_type, 'single')
+    elif isinstance(question_type, str) and question_type in QUESTION_TYPES.values():
+        q_type = question_type
+    else:
+        q_type = 'judgement' if question_type == 'judgment' else 'single'
+    q_type_name = {'single': '单选题', 'multiple': '多选题', 'judgement': '判断题', 'completion': '填空题'}[q_type]
+
+    options = data.get('options', [])
+    if isinstance(options, str):
+        options = [option.strip() for option in options.splitlines()]
+    elif isinstance(options, list):
+        options = [str(option).strip() if option is not None else '' for option in options]
+    else:
+        options = []
+    if q_type == 'completion':
+        options = []
+
+    images = data.get('images')
+    if images is None:
+        images = []
+    suggestion_title = data.get('suggestion_title', '')
+    suggestion_options = data.get('suggestion_options', '')
+    if not isinstance(images, list) or not isinstance(suggestion_title, str) or not isinstance(suggestion_options, str):
+        return jsonify(success=False, error='images 需要是数组，图片占位文本需要是字符串'), 400
+
     try:
-        runtime_summary = custom_model_manager.get_runtime_summary()
-        if not runtime_summary.get('can_answer_any'):
-            error_msg = runtime_summary.get('init_error') or "未配置可用模型，请到模型管理页添加或启用模型"
-            print(f"\n❌ {error_msg}")
-            print("="*80 + "\n")
-            return jsonify({
-                "success": False,
-                "error": error_msg,
-                "hint": "请在模型管理页配置模型并设置题型映射"
-            }), 500
-        
-        data = request.get_json()
-        
-        if not data:
-            return jsonify({"success": False, "error": "无效的请求数据"}), 400
+        prompt_question, prompt_options, image_items = collect_question_images(
+            question, options, images, suggestion_title, suggestion_options,
+        )
+    except ValueError as error:
+        return jsonify(success=False, error=str(error)), 400
 
-        logger.info(f"📥 收到搜题请求 [{request_id}]")
-        write_request_trace("request_received", request_id, {
-            "remote_addr": request.remote_addr,
-            "user_agent": request.headers.get('User-Agent', ''),
-            "json": data
-        })
-        
-        question = data.get('question', '').strip()
-        options = data.get('options', [])
-        type_num = data.get('type', 0)
-        images = data.get('images', [])  # 图片URL列表
-        
-        if not question:
-            return jsonify({"success": False, "error": "题目不能为空"}), 400
-        
-        q_type = QUESTION_TYPES.get(type_num, "single")
-        q_type_name = {"single": "单选题", "multiple": "多选题", "judgement": "判断题", "completion": "填空题"}.get(q_type, "未知题型")
-        
-        # 处理选项：支持多种格式
-        raw_options = options
-        if isinstance(options, str):
-            # 如果是字符串，按换行符分割（OCS脚本传递的格式）
-            options = [opt.strip() for opt in options.split('\n')]
-        elif isinstance(options, list):
-            # 如果是列表，清理每个选项
-            options = [str(opt).strip() if opt is not None else '' for opt in options]
-        else:
-            # 其他格式转为空列表
-            options = []
+    image_urls = [item['url'] for item in image_items]
+    use_option_labels = q_type in ('single', 'multiple') and any(item['is_option'] for item in image_items)
 
-        if q_type == "completion" and options:
-            logger.info(f"🧹 填空题忽略上传的选项/编辑器残留，共 {len(options)} 项")
-            options = []
-
+    try:
+        logger.info("收到 %s 请求 [%s]，包含 %s 个图片位置", q_type_name, request_id, len(image_items))
         write_request_trace("request_normalized", request_id, {
             "question_type": q_type,
-            "type_num": type_num,
             "question": question,
-            "raw_options": raw_options,
             "normalized_options": options,
-            "images": images
+            "image_items": image_items,
         })
-        
-        # 提取题目中的图片URL
-        image_urls = []
-        image_items = []
-        
-        # 清理URL的函数（去除扩展名后可能附加的字符）
-        def clean_url(url):
-            """清理URL，去除扩展名后可能附加的字符"""
-            url = str(url).strip()
-            # 找到最后一个图片扩展名的位置
-            match = re.search(r'\.(jpg|jpeg|png|gif|bmp|webp)', url, re.IGNORECASE)
-            if match:
-                # 只保留到扩展名结束（包括扩展名）
-                end_pos = match.end()
-                return url[:end_pos]
-            return url
-        
-        prompt_image_items = []
-        api_image_items = []
-        
-        # 从题目文本中提取图片URL（支持常见图片格式）
-        # 使用非贪婪匹配，确保在遇到图片扩展名后立即停止
-        # 匹配URL中的合法字符，但使用非贪婪模式避免匹配过多
-        img_pattern = r'(https?://[a-zA-Z0-9\-._~:/?#\[\]@!$&\'()*+,;=%]+?\.(?:jpg|jpeg|png|gif|bmp|webp))'
-        found_images = re.findall(img_pattern, question, re.IGNORECASE)
-        
-        # 清理提取的URL
-        found_images = [clean_url(url) for url in found_images]
-        
-        if found_images:
-            logger.info(f"📷 从题目中检测到 {len(found_images)} 张图片")
-        for i, img_url in enumerate(found_images, 1):
-            prompt_image_items.append({
-                "url": img_url,
-                "label": f"Question Image {i}",
-                "source": "question"
-            })
-        
-        # 从选项中提取图片URL
-        found_images_in_options = []
-        if options:
-            for option_index, option in enumerate(options):
-                option_images = re.findall(img_pattern, str(option), re.IGNORECASE)
-                option_images = [clean_url(url) for url in option_images]
-                if option_images:
-                    option_label = chr(65 + option_index)
-                    for img_url in option_images:
-                        found_images_in_options.append(img_url)
-                        prompt_image_items.append({
-                            "url": img_url,
-                            "label": f"Option {option_label}",
-                            "source": "option"
-                        })
-            if found_images_in_options:
-                logger.info(f"📷 从选项中检测到 {len(found_images_in_options)} 张图片")
+        prompt = PromptBuilder.build_prompt(prompt_question, prompt_options, q_type, use_option_labels=use_option_labels)
 
-        if images and isinstance(images, list):
-            prompt_urls = {item["url"] for item in prompt_image_items if item.get("url")}
-            for i, img in enumerate(images, 1):
-                if not img:
-                    continue
-                img_url = clean_url(img)
-                if img_url in prompt_urls:
-                    continue
-                api_image_items.append({
-                    "url": img_url,
-                    "label": f"API Image {i}",
-                    "source": "api"
-                })
-
-        raw_image_items = prompt_image_items + api_image_items
-        
-        # 过滤掉明显的图标URL（通常不是题目内容）
-        # 例如：icon/video.png, icon/audio.png, icons/ 等
-        icon_keywords = ['/icon/', '/icons/', '/icon.', 'icon/', 'video.png', 'audio.png', 'play.png', 'pause.png']
-        image_items = []
-        for item in raw_image_items:
-            img_url = item.get("url", "")
-            if not img_url:
-                continue
-
-            img_url_lower = img_url.lower()
-            if any(keyword in img_url_lower for keyword in icon_keywords):
-                logger.debug(f"跳过图标URL: {img_url}")
-                continue
-
-            image_items.append({
-                "url": img_url,
-                "label": item.get("label") or f"Image {len(image_items) + 1}"
-            })
-
-        image_urls = [item["url"] for item in image_items]
-        use_option_labels = q_type in ("single", "multiple") and any(
-            item.get("label", "").startswith("Option ") for item in image_items
-        )
-        
-        # 记录图片检测结果
-        total_found = len(found_images) + len(found_images_in_options) + len([img for img in (images or []) if img])
-        if total_found > 0:
-            logger.info(f"📷 图片检测结果: 题干{len(found_images)}张, 选项{len(found_images_in_options)}张, API传入{len(images or [])}张, 过滤后{len(image_urls)}张")
-            write_request_trace("request_images_detected", request_id, {
-                "found_images_in_question": found_images,
-                "found_images_in_options": found_images_in_options,
-                "api_images": images,
-                "image_items": image_items,
-                "image_urls": image_urls,
-                "normalized_options": options
-            })
-        
-        # 如果过滤后没有图片，记录日志
-        if len(image_urls) == 0 and total_found > 0:
-            logger.debug("所有图片URL已被过滤（可能都是图标），使用纯文本模式")
-        
-        # 控制台输出题目信息
-        print("\n" + "="*80)
-        print(f"📝 【{q_type_name}】")
-        print(f"题目: {question}")
-        if options:
-            print(f"选项: {' | '.join(options)}")
-        if image_urls:
-            print(f"📷 检测到图片: {len(image_urls)}张")
-            if found_images_in_options and len(found_images_in_options) > 0:
-                print(f"   ⚠️  选项中有图片，将自动使用豆包模型")
-            for image_item in image_items:
-                print(f"   {image_item.get('label')}: {image_item.get('url')}")
-        print("="*80)
-        
-        # 构建prompt
-        prompt = PromptBuilder.build_prompt(question, options, q_type, use_option_labels=use_option_labels)
-        
         # 确定是否启用思考模式
         force_reasoning = False
         reasoning_reasons = []
         
         # 1. 检查题型的思考配置（优先级最高）
-        type_reasoning_enabled = custom_model_manager.get_question_type_reasoning(q_type)
+        type_reasoning_enabled = custom_model_manager.get_question_type_reasoning(q_type) or (
+            bool(image_items) and custom_model_manager.get_question_type_reasoning('image')
+        )
         if type_reasoning_enabled:
             force_reasoning = True
             reasoning_reasons.append("题型配置")
@@ -2759,8 +2758,8 @@ def answer_question():
             if "图片题" not in reasoning_reasons:
                 reasoning_reasons.append("图片题")
         
-        if force_reasoning and reasoning_reasons:
-            print(f"🧠 {' + '.join(reasoning_reasons)}自动启用深度思考模式")
+        if reasoning_reasons:
+            logger.info("启用思考模式：%s", '、'.join(reasoning_reasons))
         
         # 调用模型（计时）
         # 优先使用自定义模型，支持故障转移
@@ -2784,8 +2783,7 @@ def answer_question():
             if not model:
                 continue
 
-            logger.info(f"🎯 使用模型: {model_id}")
-            print(f"🎯 使用模型: {model_id}")
+            logger.info("使用模型：%s", model_id)
 
             reasoning, raw_answer, usage_info, model_reasoning_used = _call_custom_model(
                 model_id,
@@ -2802,8 +2800,7 @@ def answer_question():
                 reasoning_used = model_reasoning_used
                 break
 
-            logger.warning(f"⚠️  模型 {model_id} 调用失败，尝试下一个模型...")
-            print(f"⚠️  模型 {model_id} 调用失败，尝试下一个模型...")
+            logger.warning("模型 %s 调用失败，尝试下一个模型", model_id)
         
         ai_time = time.time() - ai_start
         
@@ -2815,15 +2812,12 @@ def answer_question():
                     error_message = f"{q_type_name}未配置可用模型，请到模型管理页设置题型映射"
             else:
                 error_message = "可用模型均调用失败，请检查模型配置或网络连接"
-            print(f"❌ 答题失败: {error_message}")
+            logger.warning("答题失败：%s", error_message)
             return jsonify({"success": False, "error": error_message}), 500
         
-        # 提取token使用量
-        prompt_tokens = 0
-        completion_tokens = 0
-        if usage_info:
-            prompt_tokens = usage_info.get('prompt_tokens', 0)
-            completion_tokens = usage_info.get('completion_tokens', 0)
+        counts = usage_info or {}
+        usage = model_usage(counts.get('prompt_tokens'), counts.get('completion_tokens'), counts.get('total_tokens'))
+        g.answer_usage = usage
         
         # 处理答案
         processed_answer = AnswerProcessor.process_answer(
@@ -2843,14 +2837,7 @@ def answer_question():
         # 计算总耗时
         total_time = time.time() - start_time
         
-        # 控制台输出答案和耗时
-        print(f"\n🤖 AI原始回答: {raw_answer}")
-        print(f"✅ 处理后答案: {processed_answer}")
-        if ocs_answer != processed_answer:
-            print(f"🔁 OCS匹配答案: {ocs_answer}")
-        print(f"⏱️  模型答题用时: {format_time(ai_time)}")
-        print(f"⏱️  总处理用时: {format_time(total_time)}")
-        print("="*80 + "\n")
+        logger.info("完成搜题 [%s]，模型 %.2f 秒，总耗时 %.2f 秒", request_id, ai_time, total_time)
         
         # 记录到CSV文件
         save_to_csv(
@@ -2864,9 +2851,10 @@ def answer_question():
             total_time=total_time,
             model_name=model_name,
             reasoning_used=reasoning_used,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            provider=actual_provider
+            prompt_tokens=usage['prompt_tokens'],
+            completion_tokens=usage['completion_tokens'],
+            total_tokens=usage['total_tokens'],
+            provider=actual_provider,
         )
         
         # 构建响应（OCS脚本格式：返回[题目, 答案, extra_data]）
@@ -2904,9 +2892,6 @@ def answer_question():
         
         # OCS脚本期望的格式：[题目, 答案, extra_data]
         # ai=true 会让OCS自动添加"AI"标签
-        # 计算总token数
-        total_tokens = prompt_tokens + completion_tokens
-        
         ocs_format = [
             question,
             ocs_answer,
@@ -2919,11 +2904,7 @@ def answer_question():
                 "ai_time": round(ai_time, 2),
                 "total_time": round(total_time, 2),
                 # Token使用量（从API响应中提取）
-                "usage": {
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": total_tokens
-                }
+                "usage": usage,
             }
         ]
 
@@ -2939,7 +2920,8 @@ def answer_question():
             "model_id": custom_model_id,
             "model_name": model_name,
             "provider": actual_provider,
-            "reasoning_used": reasoning_used
+            "reasoning_used": reasoning_used,
+            "usage": usage,
         })
         
         # 返回兼容格式（同时支持OCS格式和原始格式）
@@ -2958,11 +2940,7 @@ def answer_question():
             "ai_time": round(ai_time, 2),
             "total_time": round(total_time, 2),
             # Token使用量（从API响应中提取）
-            "usage": {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": total_tokens
-            },
+            "usage": usage,
             # OCS脚本直接使用的格式
             "ocs_format": ocs_format
         })
@@ -2973,11 +2951,8 @@ def answer_question():
             "error": str(e),
             "elapsed_seconds": round(error_time, 3)
         })
-        print(f"\n❌ 错误: {str(e)}")
-        print(f"⏱️  处理用时: {format_time(error_time)}")
-        print("="*80 + "\n")
-        logger.error(f"处理请求错误: {str(e)}", exc_info=True)
-        return jsonify({"success": False, "error": f"服务器错误: {str(e)}"}), 500
+        logger.exception("答题请求 [%s] 处理失败，耗时 %.2f 秒", request_id, error_time)
+        return jsonify({"success": False, "error": "处理题目时发生服务器错误"}), 500
 
 
 # ==================== API 路由 ====================
@@ -2989,9 +2964,11 @@ def health_check():
     return jsonify({
         "status": "ok" if runtime.get('can_answer_any') else "error",
         "service": "OCS AI Answerer (Multi-Model)",
-        "version": "3.1.0",
+        "version": SERVICE_VERSION,
         "reasoning_enabled": ENABLE_REASONING,
         "api_configured": runtime.get('can_answer_any'),
+        "provider_count": runtime['provider_count'],
+        "configured_provider_count": runtime['configured_provider_count'],
         "model_count": runtime.get('model_count', 0),
         "enabled_model_count": runtime.get('enabled_model_count', 0),
         "ready_question_types": runtime.get('ready_question_types', []),
@@ -3003,7 +2980,7 @@ def health_check():
 @app.route('/api/config', methods=['GET'])
 @require_auth
 def get_config():
-    """获取当前配置（需要认证）- 返回完整密钥"""
+    """获取当前运行设置。"""
     runtime = custom_model_manager.get_runtime_summary()
     config = {
         # 思考模式配置
@@ -3012,12 +2989,6 @@ def get_config():
         "AUTO_REASONING_FOR_MULTIPLE": str(AUTO_REASONING_FOR_MULTIPLE).lower(),
         "AUTO_REASONING_FOR_IMAGES": str(AUTO_REASONING_FOR_IMAGES).lower(),
         
-        # AI 参数配置
-        "TEMPERATURE": str(TEMPERATURE),
-        "MAX_TOKENS": str(MAX_TOKENS),
-        "REASONING_MAX_TOKENS": str(REASONING_MAX_TOKENS),
-        "TOP_P": str(TOP_P),
-
         # 网络配置
         "HTTP_PROXY": HTTP_PROXY,
         "HTTPS_PROXY": HTTPS_PROXY,
@@ -3025,8 +2996,8 @@ def get_config():
         "MAX_RETRIES": str(MAX_RETRIES),
         
         # 系统配置
-        "HOST": HOST,
-        "PORT": str(PORT),
+        "HOST": os.getenv('HOST', HOST),
+        "PORT": os.getenv('PORT', str(PORT)),
         "DEBUG": str(os.getenv('DEBUG', 'false')).lower(),
         "CSV_LOG_FILE": os.getenv('CSV_LOG_FILE', 'ocs_answers_log.csv'),
         "LOG_LEVEL": os.getenv('LOG_LEVEL', 'INFO'),
@@ -3050,8 +3021,8 @@ def get_config():
 def save_config():
     """保存配置到 .env 文件（需要认证）- 匹配修改而非覆盖"""
     try:
-        config_data = request.get_json()
-        if not config_data:
+        config_data = request.get_json(silent=True)
+        if not isinstance(config_data, dict) or not config_data:
             return jsonify({"error": "无效的配置数据"}), 400
 
         config_data = {
@@ -3064,7 +3035,7 @@ def save_config():
             return jsonify({"error": validation_error}), 400
 
         # .env 文件路径
-        env_file = os.path.join(os.path.dirname(__file__), '.env')
+        env_file = ENV_FILE
         
         # 读取现有的 .env 文件内容（逐行）
         lines = []
@@ -3117,8 +3088,7 @@ def save_config():
                     new_lines.append(f"{key}={value}\n")
         
         # 写入文件
-        with open(env_file, 'w', encoding='utf-8') as f:
-            f.writelines(new_lines)
+        write_file_atomically(env_file, ''.join(new_lines))
 
         # 检测哪些配置项需要重启才能生效（绑定监听端口 / Flask 启动参数）
         restart_keys = []
@@ -3151,7 +3121,7 @@ def save_config():
         return jsonify({
             "success": True,
             "message": "配置已成功保存到 .env 文件",
-            "file": env_file,
+            "file": str(env_file),
             "updated": len(updated_keys),
             "added": len(new_keys),
             "restart_required": restart_required,
@@ -3185,13 +3155,14 @@ def restart_server():
                 # 打包后的 exe 环境
                 executable = sys.executable  # exe 文件路径
                 logger.info(f"检测到打包环境，重启 exe: {executable}")
+                restart_env = {**os.environ, 'PYINSTALLER_RESET_ENVIRONMENT': '1'}
                 
                 # 直接启动新的 exe 进程
                 if os.name == 'nt':  # Windows
-                    subprocess.Popen([executable], 
+                    subprocess.Popen([executable], env=restart_env,
                                    creationflags=subprocess.CREATE_NEW_CONSOLE)
                 else:  # Linux/Mac
-                    subprocess.Popen([executable])
+                    subprocess.Popen([executable], env=restart_env)
                 
                 # 退出当前进程
                 os._exit(0)
@@ -3221,211 +3192,164 @@ def restart_server():
         return jsonify({"error": f"重启失败: {str(e)}"}), 500
 
 
-@app.route('/api/csv/stats', methods=['GET'])
-def get_csv_stats():
-    """获取CSV统计数据（支持筛选）"""
-    csv_file = os.getenv('CSV_LOG_FILE', 'ocs_answers_log.csv')
-    
-    # 获取筛选参数
-    search = request.args.get('search', '')
+def filtered_answer_rows():
+    file_path = Path(os.getenv('CSV_LOG_FILE', 'ocs_answers_log.csv'))
+    search = request.args.get('search', '').strip().casefold()
     question_type = request.args.get('type', '')
     reasoning = request.args.get('reasoning', '')
+    reasoning = {'思考模式': '是', '普通模式': '否'}.get(reasoning, reasoning)
     date_filter = request.args.get('date', 'all')
-    custom_date = request.args.get('custom_date', '')
-    
+    today = datetime.now().date()
+    earliest = latest = None
+    if date_filter in ('today', 'week', 'month'):
+        days = {'today': 0, 'week': 6, 'month': 29}[date_filter]
+        earliest, latest = today - timedelta(days=days), today
+    elif date_filter == 'custom' and request.args.get('custom_date'):
+        start, _, end = request.args['custom_date'].partition(',')
+        earliest = datetime.strptime(start, '%Y-%m-%d').date()
+        latest = datetime.strptime(end, '%Y-%m-%d').date() if end else earliest
+
     try:
-        if not os.path.exists(csv_file):
-            return jsonify({"error": "CSV文件不存在"}), 404
-        
-        # 读取并解析CSV
-        import csv as csv_module
+        stream = file_path.open(encoding='utf-8-sig')
+    except FileNotFoundError:
+        return
+    with stream:
+        for row in csv.DictReader(stream):
+            if search and not any(search in str(value or '').casefold() for value in row.values()):
+                continue
+            if question_type and row.get('题型') != question_type:
+                continue
+            if reasoning and (row.get('思考模式') or '否') != reasoning:
+                continue
+            if earliest and latest:
+                record_date = (row.get('时间戳') or '')[:10]
+                if not earliest.isoformat() <= record_date <= latest.isoformat():
+                    continue
+            row.pop(None, None)
+            yield row
+
+
+@app.route('/api/csv/stats', methods=['GET'])
+@require_auth
+def get_csv_stats():
+    """获取CSV统计数据（支持筛选）"""
+    try:
         stats = {
             'total': 0,
             'avgTime': 0,
             'reasoningCount': 0,
             'totalTime': 0,
             'totalCost': 0,
-            'totalTokens': 0,
-            'inputTokens': 0,
-            'outputTokens': 0,
+            'totalTokens': None,
+            'inputTokens': None,
+            'outputTokens': None,
             'typeCounts': {},
             'timeRanges': {'0-2秒': 0, '2-5秒': 0, '5-10秒': 0, '10秒以上': 0},
             'reasoningCounts': {'思考模式': 0, '普通模式': 0},
             'dailyCounts': {}
         }
-        
-        with open(csv_file, 'r', encoding='utf-8-sig') as f:
-            reader = csv_module.DictReader(f)
-            total_ai_time = 0
-            
-            for row in reader:
-                # 应用筛选
-                row_text = '|'.join(row.values()).lower()
-                if search and search.lower() not in row_text:
-                    continue
-                if question_type and row.get('题型', '') != question_type:
-                    continue
-                if reasoning and row.get('思考模式', '') != reasoning:
-                    continue
-                # TODO: 日期筛选
-                
-                # 统计
-                stats['total'] += 1
-                
-                # AI耗时
-                ai_time = float(row.get('AI耗时(秒)', 0) or 0)
-                total_ai_time += ai_time
-                
-                # 总耗时
-                stats['totalTime'] += float(row.get('总耗时(秒)', 0) or 0)
-                
-                # 费用
-                stats['totalCost'] += float(row.get('费用(元)', 0) or 0)
-                
-                # Token统计
-                stats['totalTokens'] += int(row.get('总Token', 0) or 0)
-                stats['inputTokens'] += int(row.get('输入Token', 0) or 0)
-                stats['outputTokens'] += int(row.get('输出Token', 0) or 0)
-                
-                # 思考模式
-                if row.get('思考模式', '') == '是':
-                    stats['reasoningCount'] += 1
-                    stats['reasoningCounts']['思考模式'] += 1
-                else:
-                    stats['reasoningCounts']['普通模式'] += 1
-                
-                # 题型分布
-                q_type = row.get('题型', '未知')
-                stats['typeCounts'][q_type] = stats['typeCounts'].get(q_type, 0) + 1
-                
-                # 耗时分布
-                if ai_time <= 2:
-                    stats['timeRanges']['0-2秒'] += 1
-                elif ai_time <= 5:
-                    stats['timeRanges']['2-5秒'] += 1
-                elif ai_time <= 10:
-                    stats['timeRanges']['5-10秒'] += 1
-                else:
-                    stats['timeRanges']['10秒以上'] += 1
-                
-                # 每日答题量
-                timestamp = row.get('时间戳', '')
-                if timestamp:
-                    date = timestamp.split(' ')[0]
-                    stats['dailyCounts'][date] = stats['dailyCounts'].get(date, 0) + 1
-        
+
+        total_ai_time = 0
+        for row in filtered_answer_rows():
+
+            stats['total'] += 1
+
+            # AI耗时
+            ai_time = float(row.get('AI耗时(秒)', 0) or 0)
+            total_ai_time += ai_time
+
+            # 总耗时
+            stats['totalTime'] += float(row.get('总耗时(秒)', 0) or 0)
+
+            # 费用
+            stats['totalCost'] += float(row.get('费用(元)', 0) or 0)
+
+            # Token统计
+            for key, column in (('totalTokens', '总Token'), ('inputTokens', '输入Token'), ('outputTokens', '输出Token')):
+                count = parse_token_count(row.get(column))
+                if count is not None:
+                    stats[key] = (stats[key] or 0) + count
+
+            # 思考模式
+            if row.get('思考模式', '') == '是':
+                stats['reasoningCount'] += 1
+                stats['reasoningCounts']['思考模式'] += 1
+            else:
+                stats['reasoningCounts']['普通模式'] += 1
+
+            # 题型分布
+            q_type = row.get('题型', '未知')
+            stats['typeCounts'][q_type] = stats['typeCounts'].get(q_type, 0) + 1
+
+            # 耗时分布
+            if ai_time <= 2:
+                stats['timeRanges']['0-2秒'] += 1
+            elif ai_time <= 5:
+                stats['timeRanges']['2-5秒'] += 1
+            elif ai_time <= 10:
+                stats['timeRanges']['5-10秒'] += 1
+            else:
+                stats['timeRanges']['10秒以上'] += 1
+
+            # 每日答题量
+            timestamp = row.get('时间戳', '')
+            if timestamp:
+                date = timestamp.split(' ')[0]
+                stats['dailyCounts'][date] = stats['dailyCounts'].get(date, 0) + 1
+
         # 计算平均值
         if stats['total'] > 0:
             stats['avgTime'] = total_ai_time / stats['total']
             stats['totalTime'] = stats['totalTime'] / 60  # 转换为分钟
-        
+
         return jsonify(stats)
-        
+
     except Exception as e:
         logger.error(f"获取统计数据失败: {str(e)}")
         return jsonify({"error": f"获取统计数据失败: {str(e)}"}), 500
 
 
 @app.route('/api/csv', methods=['GET'])
+@require_auth
 def get_csv():
     """获取CSV日志文件（返回JSON格式，支持分页和筛选，时间倒序）"""
-    csv_file = os.getenv('CSV_LOG_FILE', 'ocs_answers_log.csv')
-    
-    # 获取分页参数
     page = request.args.get('page', type=int)
     page_size = request.args.get('page_size', type=int)
-    export_all = request.args.get('export', '') == 'true'  # 是否导出全部数据
-    
-    # 获取筛选参数
-    search = request.args.get('search', '')
-    question_type = request.args.get('type', '')
-    reasoning = request.args.get('reasoning', '')
-    date_filter = request.args.get('date', 'all')
-    custom_date = request.args.get('custom_date', '')
-    
+    export_all = request.args.get('export', '') == 'true'
+    if (page is not None and page < 1) or (page_size is not None and not 1 <= page_size <= 500):
+        return jsonify(error='分页参数无效'), 400
+
     try:
-        if not os.path.exists(csv_file):
-            return jsonify({"error": "CSV文件不存在"}), 404
-        
-        # 使用DictReader解析CSV为字典列表
-        all_data = []
-        with open(csv_file, 'r', encoding='utf-8-sig') as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                # 应用筛选
-                if search and search.lower() not in str(row).lower():
-                    continue
-                if question_type and row.get('题型', '') != question_type:
-                    continue
-                if reasoning:
-                    if reasoning == '思考模式':
-                        if row.get('思考模式', '否') == '否':
-                            continue
-                    elif reasoning == '普通模式':
-                        if row.get('思考模式', '否') != '否':
-                            continue
-                
-                # 日期筛选
-                if date_filter != 'all':
-                    timestamp = row.get('时间戳', '')
-                    if timestamp:
-                        try:
-                            from datetime import datetime, timedelta
-                            record_date = datetime.strptime(timestamp.split()[0], '%Y-%m-%d')
-                            today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-                            
-                            if date_filter == 'today':
-                                if record_date.date() != today.date():
-                                    continue
-                            elif date_filter == 'week':
-                                week_ago = today - timedelta(days=7)
-                                if record_date < week_ago:
-                                    continue
-                            elif date_filter == 'month':
-                                month_ago = today - timedelta(days=30)
-                                if record_date < month_ago:
-                                    continue
-                            elif date_filter == 'custom' and custom_date:
-                                date_range = custom_date.split(',')
-                                if len(date_range) == 2:
-                                    start_date = datetime.strptime(date_range[0], '%Y-%m-%d')
-                                    end_date = datetime.strptime(date_range[1], '%Y-%m-%d')
-                                    if not (start_date <= record_date <= end_date):
-                                        continue
-                        except:
-                            pass
-                
-                all_data.append(row)
-        
+        all_data = list(filtered_answer_rows())
         # 按时间戳倒序排序（最新的在前面）
         all_data.sort(key=lambda x: x.get('时间戳', ''), reverse=True)
-        
+
         total = len(all_data)
-        
+
         # 如果是导出全部数据
         if export_all:
             return jsonify({
                 "data": all_data,
                 "total": total
             })
-        
+
         # 如果没有分页参数，返回全部数据
         if page is None or page_size is None:
             return jsonify({
                 "data": all_data,
                 "total": total
             })
-        
+
         # 分页处理
         total_pages = (total + page_size - 1) // page_size if total > 0 else 0
         start = (page - 1) * page_size
         end = min(start + page_size, total)
-        
+
         if start >= total or start < 0:
             paginated_data = []
         else:
             paginated_data = all_data[start:end]
-        
+
         return jsonify({
             "data": paginated_data,
             "total": total,
@@ -3433,7 +3357,7 @@ def get_csv():
             "page_size": page_size,
             "total_pages": total_pages
         })
-        
+
     except Exception as e:
         logger.error(f"读取CSV文件失败: {str(e)}")
         return jsonify({"error": f"读取CSV文件失败: {str(e)}"}), 500
@@ -3471,6 +3395,362 @@ def clear_csv():
 
 # ==================== 自定义模型管理API ====================
 
+MODEL_FIELDS = {
+    'name', 'model_name', 'is_multimodal', 'max_tokens', 'supports_reasoning',
+    'reasoning_param_name', 'reasoning_param_value', 'enabled',
+}
+
+
+def validate_provider_config(payload, current=None):
+    current = current or {}
+    name = payload.get('name', current.get('name', ''))
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError('请填写供应商名称')
+    protocol = payload.get('api_protocol', current.get('api_protocol', MODEL_API_CHAT))
+    if protocol not in MODEL_API_PROTOCOLS:
+        raise ValueError('不支持的接口协议')
+    default_provider, default_url = NATIVE_MODEL_DEFAULTS.get(protocol, ('openai', ''))
+    base_url = payload.get('base_url', current.get('base_url', default_url))
+    base_url = base_url.strip().rstrip('/') if isinstance(base_url, str) else ''
+    base_url = base_url or default_url
+    parsed = http_url(base_url)
+    if not parsed or parsed.query:
+        raise ValueError('请输入有效的供应商 API 地址')
+    auth_required = payload.get('auth_required', current.get('auth_required', True))
+    enabled = payload.get('enabled', current.get('enabled', True))
+    if type(auth_required) is not bool or type(enabled) is not bool:
+        raise ValueError('供应商状态与鉴权选项必须是布尔值')
+    api_key = payload.get('api_key', current.get('api_key', '')) if auth_required else ''
+    if not isinstance(api_key, str) or (api_key and not re.fullmatch(r'[!-~]+', api_key)):
+        raise ValueError('供应商 API 密钥只能包含可见 ASCII 字符')
+    if api_key and 'api_key' not in payload and base_url != current.get('base_url', '').rstrip('/'):
+        raise ValueError('API 地址已更改，请填写新地址的 API 密钥或清除原密钥')
+    provider_type = current.get('provider', default_provider)
+    if protocol != current.get('api_protocol'):
+        provider_type = default_provider
+    return {
+        'name': name.strip(), 'api_protocol': protocol, 'base_url': base_url, 'api_key': api_key,
+        'provider': provider_type, 'enabled': enabled, 'auth_required': auth_required,
+    }
+
+
+def validate_model_fields(payload, provider, current=None):
+    config = {key: value for key, value in payload.items() if key in MODEL_FIELDS}
+    current = current or {}
+    model = {**current, **config}
+    protocol = provider['api_protocol']
+    if protocol in NATIVE_MODEL_DEFAULTS and 'reasoning_param_value' not in model:
+        config['reasoning_param_value'] = ''
+    for field in ('name', 'model_name'):
+        value = model.get(field)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f'{field} 不能为空')
+        if field in config:
+            config[field] = value.strip()
+    if protocol == MODEL_API_GEMINI:
+        try:
+            gemini_endpoint(provider['base_url'], model['model_name'].strip())
+        except NativeModelError as error:
+            raise ValueError(str(error)) from error
+    limit = model.get('max_tokens')
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError('输出上限需要是正整数，留空可使用上游默认值')
+    for field in ('is_multimodal', 'supports_reasoning', 'enabled'):
+        if field in config and type(config[field]) is not bool:
+            raise ValueError(f'{field} 必须是布尔值')
+    param = model.get('reasoning_param_name', 'reasoning_effort')
+    if not isinstance(param, str) or not re.fullmatch(r'[a-zA-Z_][a-zA-Z_0-9]*', param):
+        raise ValueError('思考参数名只能包含英文字母、数字或下划线')
+    if 'reasoning_param_value' in config and not isinstance(config['reasoning_param_value'], (str, bool, int, float, dict)):
+        raise ValueError('思考参数值格式无效')
+    return config
+
+
+def resolve_model_provider(manager, payload, current=None):
+    """兼容旧模型写入接口。连接参数单独变化时只重新关联该模型。"""
+    current = current or {}
+    if 'provider_id' in payload:
+        provider_id = payload['provider_id']
+        if not isinstance(provider_id, str) or provider_id not in manager.providers:
+            raise ValueError('请选择有效的供应商')
+        if any(field in payload for field in PROVIDER_CONNECTION_FIELDS):
+            raise ValueError('请在供应商页面修改连接设置')
+        return provider_id, manager.providers[provider_id]
+
+    connection = {field: payload[field] for field in PROVIDER_CONNECTION_FIELDS
+                  if field in payload and not (field == 'api_key' and payload[field] is None)}
+    if current and not connection:
+        provider_id = current['provider_id']
+        if provider_id not in manager.providers:
+            raise ValueError('请选择有效的供应商')
+        return provider_id, manager.providers[provider_id]
+
+    provider = validate_provider_config(
+        {'name': '自定义供应商', 'api_protocol': MODEL_API_COMPAT_OPENAI, **connection} if not current
+        else {'name': '自定义供应商', **connection},
+        current,
+    )
+    if 'provider' in connection:
+        provider_type = connection['provider']
+        if not isinstance(provider_type, str) or not provider_type.strip():
+            raise ValueError('provider 不能为空')
+        provider['provider'] = provider_type.strip()
+    provider_id = current.get('provider_id')
+    original = manager.providers.get(provider_id)
+    if original and all(original.get(field) == provider[field] for field in PROVIDER_CONNECTION_FIELDS):
+        return provider_id, original
+    return None, provider
+
+
+def public_model_config(config):
+    result = {key: value for key, value in config.items() if key != 'api_key'}
+    result['api_key_configured'] = bool(config.get('api_key'))
+    result['available'] = model_is_available(config)
+    return result
+
+
+def read_provider_models(base_url, protocol, api_key):
+    is_gemini = protocol == MODEL_API_GEMINI
+    if is_gemini:
+        url = gemini_api_root(base_url) + '/models'
+        headers = {'x-goog-api-key': api_key} if api_key else {}
+        params = {'pageSize': 1000}
+        cursor_field = 'pageToken'
+    elif protocol == MODEL_API_ANTHROPIC:
+        url = anthropic_api_root(base_url) + '/models'
+        headers = anthropic_headers(url, api_key)
+        params = {'limit': 100}
+        cursor_field = 'after_id'
+    else:
+        base = urlsplit(base_url)
+        path = re.sub(r'/(?:chat/completions|responses|models)$', '', base.path.rstrip('/'))
+        if base.hostname == 'api.openai.com' and not path:
+            path = '/v1'
+        url = urlunsplit(base._replace(path=path + '/models'))
+        headers = {'Authorization': f'Bearer {api_key}'} if api_key else {}
+        params = {}
+        cursor_field = None
+
+    catalog = {}
+    seen_cursors = set()
+    deadline = time.monotonic() + min(TIMEOUT, 25)
+    with create_http_client(timeout=min(TIMEOUT, 25), follow_redirects=False) as client:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise NativeModelError(504, '拉取供应商模型列表超时')
+            response = decode_model_response(
+                client.get(url, headers=headers, params=params, timeout=remaining), api_key,
+            )
+            rows = response.get('models' if is_gemini else 'data')
+            if not isinstance(rows, list):
+                raise NativeModelError(502, '供应商没有返回可识别的模型列表')
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                if is_gemini:
+                    methods = row.get('supportedGenerationMethods')
+                    if isinstance(methods, list) and 'generateContent' not in methods:
+                        continue
+                    name = row.get('name')
+                    model_id = catalog_model_name(name, protocol) if isinstance(name, str) else None
+                    display_name = row.get('displayName')
+                else:
+                    model_id = row.get('id')
+                    display_name = row.get('display_name')
+                if isinstance(model_id, str) and model_id.strip():
+                    label = display_name.strip() if isinstance(display_name, str) else ''
+                    catalog[model_id] = {'id': model_id, 'name': label or model_id}
+
+            if is_gemini:
+                cursor = response.get('nextPageToken')
+            elif cursor_field == 'after_id' and response.get('has_more'):
+                cursor = response.get('last_id')
+                if not cursor:
+                    raise NativeModelError(502, '供应商模型列表缺少下一页游标')
+            else:
+                cursor = None
+            if not cursor:
+                break
+            if not isinstance(cursor, str) or cursor in seen_cursors:
+                raise NativeModelError(502, '供应商模型列表返回了无效的分页游标')
+            seen_cursors.add(cursor)
+            params[cursor_field] = cursor
+
+    return sorted(catalog.values(), key=lambda entry: entry['id'].casefold())
+
+
+@app.route('/api/models/catalog', methods=['POST'])
+@require_auth
+def list_provider_models():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error='需要 JSON 请求对象'), 400
+
+    model_id = data.get('model_id')
+    saved = {}
+    if model_id is not None:
+        if not isinstance(model_id, str):
+            return jsonify(error='已保存的模型标识无效'), 400
+        saved = custom_model_manager.get_model(model_id)
+        if saved is None:
+            return jsonify(error='已保存的模型不存在'), 404
+
+    protocol = data.get('api_protocol', saved.get('api_protocol', MODEL_API_COMPAT_OPENAI))
+    if protocol not in MODEL_API_PROTOCOLS:
+        return jsonify(error='不支持的模型接口协议'), 400
+    base_url = data.get('base_url', saved.get('base_url', ''))
+    if isinstance(base_url, str):
+        base_url = base_url.strip()
+    if not base_url and protocol in (MODEL_API_ANTHROPIC, MODEL_API_GEMINI):
+        base_url = NATIVE_MODEL_DEFAULTS[protocol][1]
+    parsed = http_url(base_url)
+    if not parsed or parsed.query:
+        return jsonify(error='请输入有效的服务商 API 地址'), 400
+
+    if 'api_key' in data:
+        api_key = data['api_key']
+    elif saved.get('api_key'):
+        if base_url.rstrip('/') != saved['base_url'].rstrip('/'):
+            return jsonify(error='API 地址已更改，请为新地址填写 API 密钥'), 400
+        api_key = saved['api_key']
+    else:
+        api_key = None
+    if not isinstance(api_key, str) or not re.fullmatch(r'[!-~]+', api_key):
+        return jsonify(error='请填写服务商 API 密钥'), 400
+
+    return provider_catalog_response(base_url, protocol, api_key)
+
+
+def provider_catalog_response(base_url, protocol, api_key):
+    try:
+        return jsonify(models=read_provider_models(base_url, protocol, api_key))
+    except NativeModelError as error:
+        return jsonify(error=str(error)), 502
+    except Exception as error:
+        message = str(error).replace(api_key, '[已隐藏]') if api_key else str(error)
+        logger.warning('拉取供应商模型列表失败：%s', message[:500])
+        return jsonify(error='无法连接供应商的模型列表接口，请检查 API 地址和网络'), 502
+
+
+def public_provider_config(provider, model_count):
+    return {
+        'name': provider['name'], 'base_url': provider['base_url'], 'api_protocol': provider['api_protocol'],
+        'enabled': provider.get('enabled', True), 'auth_required': provider.get('auth_required', True),
+        'api_key_configured': bool(provider.get('api_key')), 'model_count': model_count,
+    }
+
+
+@app.route('/api/providers', methods=['GET', 'POST'])
+@require_auth
+def manage_providers():
+    manager = custom_model_manager
+    with manager.lock:
+        if request.method == 'GET':
+            counts = {}
+            for model in manager.models.values():
+                provider_id = model['provider_id']
+                counts[provider_id] = counts.get(provider_id, 0) + 1
+            return jsonify(providers={
+                provider_id: public_provider_config(provider, counts.get(provider_id, 0))
+                for provider_id, provider in manager.providers.items()
+            })
+
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify(error='需要 JSON 请求对象'), 400
+        try:
+            provider = validate_provider_config(data)
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+        provider_id = 'provider_' + secrets.token_hex(8)
+        if not manager.save_provider(provider_id, provider):
+            return jsonify(error='保存配置失败'), 500
+        return jsonify(provider_id=provider_id, provider=public_provider_config(provider, 0)), 201
+
+
+@app.route('/api/providers/<provider_id>', methods=['PUT', 'DELETE'])
+@require_auth
+def manage_provider(provider_id):
+    manager = custom_model_manager
+    with manager.lock:
+        current = manager.providers.get(provider_id)
+        if current is None:
+            return jsonify(error='供应商不存在'), 404
+        models = [model for model in manager.models.values() if model['provider_id'] == provider_id]
+        if request.method == 'DELETE':
+            if models:
+                return jsonify(error='请先移除或转移该供应商下的模型'), 409
+            if not manager.delete_provider(provider_id):
+                return jsonify(error='保存配置失败'), 500
+            return jsonify(success=True)
+
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify(error='需要 JSON 请求对象'), 400
+        try:
+            provider = validate_provider_config(data, current)
+            if provider['api_protocol'] != current['api_protocol']:
+                for model in models:
+                    validate_model_fields({}, provider, model)
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+        if not manager.save_provider(provider_id, provider):
+            return jsonify(error='保存配置失败'), 500
+        return jsonify(provider=public_provider_config(provider, len(models)))
+
+
+@app.route('/api/providers/<provider_id>/catalog', methods=['GET'])
+@require_auth
+def saved_provider_catalog(provider_id):
+    manager = custom_model_manager
+    with manager.lock:
+        provider = manager.providers.get(provider_id)
+    if provider is None:
+        return jsonify(error='供应商不存在'), 404
+    if not provider_has_credentials(provider):
+        return jsonify(error='请先保存供应商 API 密钥'), 400
+    if not provider['base_url']:
+        return jsonify(error='请先设置供应商 API 地址'), 400
+    if not provider.get('enabled', True):
+        return jsonify(error='请先启用该供应商'), 400
+    return provider_catalog_response(provider['base_url'], provider['api_protocol'], provider.get('api_key', ''))
+
+
+@app.route('/api/providers/<provider_id>/models', methods=['POST'])
+@require_auth
+def import_provider_models(provider_id):
+    data = request.get_json(silent=True)
+    entries = data.get('models') if isinstance(data, dict) else None
+    if not isinstance(entries, list) or not entries or any(not isinstance(entry, dict) for entry in entries):
+        return jsonify(error='请提交至少一个模型'), 400
+
+    manager = custom_model_manager
+    with manager.lock:
+        provider = manager.providers.get(provider_id)
+        if provider is None:
+            return jsonify(error='供应商不存在'), 404
+        protocol = provider['api_protocol']
+        known = {catalog_model_name(model['model_name'], protocol) for model in manager.models.values()
+                 if model['provider_id'] == provider_id}
+        added, skipped = {}, []
+        try:
+            for entry in entries:
+                config = validate_model_fields(entry, provider)
+                model_name = catalog_model_name(config['model_name'], protocol)
+                if model_name in known:
+                    skipped.append(model_name)
+                    continue
+                known.add(model_name)
+                config.update(provider_id=provider_id, model_name=model_name)
+                added['model_' + secrets.token_hex(8)] = config
+        except ValueError as error:
+            return jsonify(error=str(error)), 400
+        if not manager.add_models(added):
+            return jsonify(error='保存配置失败'), 500
+        return jsonify(model_ids=list(added), skipped=skipped), 201 if added else 200
+
+
 @app.route('/api/models', methods=['GET'])
 @require_auth
 def get_custom_models():
@@ -3492,23 +3772,14 @@ def get_custom_models():
     """
     try:
         enabled_only = request.args.get('enabled_only', 'false').lower() == 'true'
-        models = custom_model_manager.get_all_models(enabled_only=enabled_only)
-        
-        # 移除敏感信息（API密钥只返回部分）
-        safe_models = {}
-        for model_id, config in models.items():
-            safe_config = config.copy()
-            if 'api_key' in safe_config and safe_config['api_key']:
-                # 只显示前4位和后4位
-                key = safe_config['api_key']
-                if len(key) > 8:
-                    safe_config['api_key'] = key[:4] + '*' * (len(key) - 8) + key[-4:]
-            safe_models[model_id] = safe_config
-        
+        with custom_model_manager.lock:
+            models = custom_model_manager.get_all_models(enabled_only=enabled_only)
+            safe_models = {model_id: public_model_config(config) for model_id, config in models.items()}
+            mappings = copy.deepcopy(custom_model_manager.question_type_models)
         return jsonify({
             "success": True,
             "models": safe_models,
-            "question_type_models": custom_model_manager.question_type_models
+            "question_type_models": mappings
         })
     except Exception as e:
         logger.error(f"获取自定义模型列表失败: {str(e)}")
@@ -3526,7 +3797,7 @@ def get_custom_model(model_id):
 
         return jsonify({
             "success": True,
-            "model": model
+            "model": public_model_config(model)
         })
     except Exception as e:
         logger.error(f"获取模型详情失败: {str(e)}")
@@ -3549,29 +3820,37 @@ def add_custom_model():
             "model_name": "gpt-4",
             "is_multimodal": false,
             "max_tokens": 2000,
-            "temperature": 0.1,
-            "top_p": 0.95,
             "supports_reasoning": false
         }
     """
     try:
-        data = request.get_json()
-        if not data:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
             return jsonify({"success": False, "error": "无效的请求数据"}), 400
         
         model_id = data.get('model_id')
-        if not model_id:
-            return jsonify({"success": False, "error": "缺少model_id"}), 400
-        
-        # 移除model_id，因为它作为键使用
-        model_config = {k: v for k, v in data.items() if k != 'model_id'}
-        
-        success, message = custom_model_manager.add_model(model_id, model_config)
-        
-        if success:
-            return jsonify({"success": True, "message": message})
-        else:
-            return jsonify({"success": False, "error": message}), 400
+        if not isinstance(model_id, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}', model_id):
+            return jsonify({"success": False, "error": "模型 ID 需要由字母、数字、下划线、横线或点组成"}), 400
+
+        manager = custom_model_manager
+        with manager.lock:
+            if model_id in manager.models:
+                return jsonify(success=False, error='模型 ID 已存在'), 400
+            provider_id, provider = resolve_model_provider(manager, data)
+            model_config = validate_model_fields(data, provider)
+            previous_providers = manager.providers.copy()
+            if provider_id is None:
+                model_config = manager._separate_legacy_connection({
+                    **model_config, **{field: provider[field] for field in PROVIDER_CONNECTION_FIELDS},
+                })
+            else:
+                model_config['provider_id'] = provider_id
+            if not manager.add_models({model_id: model_config}):
+                manager.providers = previous_providers
+                return jsonify(success=False, error='保存配置失败'), 500
+        return jsonify(success=True, message='模型添加成功')
+    except ValueError as error:
+        return jsonify(success=False, error=str(error)), 400
     except Exception as e:
         logger.error(f"添加自定义模型失败: {str(e)}")
         return jsonify({"success": False, "error": str(e)}), 500
@@ -3586,16 +3865,44 @@ def update_custom_model(model_id):
     请求体: 同添加模型，但所有字段都是可选的
     """
     try:
-        data = request.get_json()
-        if not data:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not data:
             return jsonify({"success": False, "error": "无效的请求数据"}), 400
-        
-        success, message = custom_model_manager.update_model(model_id, data)
+
+        manager = custom_model_manager
+        with manager.lock:
+            current = manager.get_model(model_id)
+            if current is None:
+                return jsonify(success=False, error='模型不存在'), 404
+            provider_id, provider = resolve_model_provider(manager, data, current)
+            model_config = validate_model_fields(data, provider, current)
+            if 'provider_id' in data:
+                protocol = provider['api_protocol']
+                previous_name = catalog_model_name(current['model_name'], protocol)
+                new_name = catalog_model_name(model_config.get('model_name', current['model_name']), protocol)
+                if (provider_id != current['provider_id'] or new_name != previous_name) and any(
+                    other_id != model_id and other['provider_id'] == provider_id
+                    and catalog_model_name(other['model_name'], protocol) == new_name
+                    for other_id, other in manager.models.items()
+                ):
+                    return jsonify(success=False, error='该供应商下已添加此模型'), 409
+            previous_providers = manager.providers.copy()
+            if provider_id is None:
+                model_config = manager._separate_legacy_connection({
+                    **model_config, **{field: provider[field] for field in PROVIDER_CONNECTION_FIELDS},
+                })
+            else:
+                model_config['provider_id'] = provider_id
+            success, message = manager.update_model(model_id, model_config)
+            if not success:
+                manager.providers = previous_providers
         
         if success:
             return jsonify({"success": True, "message": message})
         else:
             return jsonify({"success": False, "error": message}), 400
+    except ValueError as error:
+        return jsonify(success=False, error=str(error)), 400
     except Exception as e:
         logger.error(f"更新自定义模型失败: {str(e)}")
         return jsonify({"success": False, "error": str(e)}), 500
@@ -3606,7 +3913,8 @@ def update_custom_model(model_id):
 def delete_custom_model(model_id):
     """删除自定义模型（需要认证）"""
     try:
-        success, message = custom_model_manager.delete_model(model_id)
+        with custom_model_manager.lock:
+            success, message = custom_model_manager.delete_model(model_id)
         
         if success:
             return jsonify({"success": True, "message": message})
@@ -3631,7 +3939,8 @@ def get_question_type_models(question_type):
         return jsonify({
             "success": True,
             "question_type": question_type,
-            "model_ids": model_ids
+            "model_ids": model_ids,
+            "enable_reasoning": custom_model_manager.get_question_type_reasoning(question_type),
         })
     except Exception as e:
         logger.error(f"获取题型模型列表失败: {str(e)}")
@@ -3656,22 +3965,23 @@ def set_question_type_models(question_type):
         - enable_reasoning: 为该题型启用思考模式（原生思考模型会自动启用，无需配置）
     """
     try:
-        data = request.get_json()
-        if not data:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
             return jsonify({"success": False, "error": "无效的请求数据"}), 400
         
         model_ids = data.get('model_ids', [])
-        if not isinstance(model_ids, list):
-            return jsonify({"success": False, "error": "model_ids必须是数组"}), 400
+        if not isinstance(model_ids, list) or not all(isinstance(model_id, str) for model_id in model_ids):
+            return jsonify({"success": False, "error": "model_ids 必须是字符串数组"}), 400
         
         # 获取思考模式配置（可选）
         enable_reasoning = data.get('enable_reasoning', None)
-        
-        success, message = custom_model_manager.set_question_type_models(
-            question_type, 
-            model_ids,
-            enable_reasoning
-        )
+        if enable_reasoning is not None and type(enable_reasoning) is not bool:
+            return jsonify(success=False, error='enable_reasoning 必须是布尔值'), 400
+
+        with custom_model_manager.lock:
+            success, message = custom_model_manager.set_question_type_models(
+                question_type, model_ids, enable_reasoning,
+            )
         
         if success:
             return jsonify({"success": True, "message": message})
@@ -3685,155 +3995,212 @@ def set_question_type_models(question_type):
 @app.route('/api/models/test/<model_id>', methods=['POST'])
 @require_auth
 def test_custom_model(model_id):
-    """
-    测试自定义模型连接（需要认证）
-    
-    请求体:
-        {
-            "test_prompt": "你好"  // 可选，默认为简单测试
-        }
-    
-    响应:
-        {
-            "success": true,
-            "response": "模型返回内容",
-            "latency": 1.23,
-            "tokens": {...}
-        }
-    """
-    try:
-        model = custom_model_manager.get_model(model_id)
-        if not model:
-            return jsonify({"success": False, "error": "模型不存在"}), 404
-        
-        data = request.get_json() or {}
-        test_prompt = data.get('test_prompt', '请用一句话介绍你自己')
-        
-        start_time = time.time()
-        
+    model = custom_model_manager.get_model(model_id)
+    if not model:
+        return jsonify(success=False, error='模型不存在'), 404
+    if not model['provider_enabled']:
+        return jsonify(success=False, error='请先启用此模型的供应商'), 400
+    if not model['base_url'] or not provider_has_credentials(model):
+        return jsonify(success=False, error='请先完善供应商连接配置'), 400
+
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify(success=False, error='无效的测试数据'), 400
+
+    prompt = data.get('test_prompt', '请用一句话介绍你自己')
+    if not isinstance(prompt, str) or not prompt.strip():
+        return jsonify(success=False, error='测试内容不能为空'), 400
+
+    image_items = []
+    if data.get('image'):
+        if not model.get('is_multimodal'):
+            return jsonify(success=False, error='请先为此模型启用图片输入'), 400
         try:
-            with create_http_client(timeout=min(TIMEOUT, 30.0), follow_redirects=True) as http_client:
-                test_client = OpenAI(
-                    api_key=model['api_key'],
-                    base_url=model['base_url'],
-                    http_client=http_client,
-                    max_retries=1
-                )
+            image_items.append({"url": normalize_image_source(data['image']), "label": "测试图片"})
+        except ValueError as error:
+            return jsonify(success=False, error=str(error)), 400
 
-                if should_use_openai_responses(model):
-                    response = test_client.responses.create(
-                        model=model['model_name'],
-                        input=[
-                            {
-                                "role": "system",
-                                "content": [{"type": "input_text", "text": "你是一个有帮助的AI助手。"}]
-                            },
-                            {
-                                "role": "user",
-                                "content": [{"type": "input_text", "text": test_prompt}]
-                            }
-                        ],
-                        max_output_tokens=100,
-                        temperature=0.7
-                    )
-                    response_text = extract_text_from_responses_api(response)
-                else:
-                    response = test_client.chat.completions.create(
-                        model=model['model_name'],
-                        messages=[
-                            {"role": "system", "content": "你是一个有帮助的AI助手。"},
-                            {"role": "user", "content": test_prompt}
-                        ],
-                        max_tokens=100,
-                        temperature=0.7
-                    )
-                    response_text = extract_text_from_chat_completions(response)
-            
-            latency = time.time() - start_time
-            usage = extract_usage_from_response(response)
-            
-            result = {
-                "success": True,
-                "response": response_text,
-                "latency": round(latency, 2),
-                "tokens": {
-                    "prompt": usage.get('prompt_tokens', 0),
-                    "completion": usage.get('completion_tokens', 0),
-                    "total": usage.get('total_tokens', 0)
-                }
-            }
-            
-            logger.info(f"✅ 模型测试成功: {model_id}, 延迟: {latency:.2f}秒")
-            return jsonify(result)
-            
-        except Exception as e:
-            error_msg = str(e)
-            logger.error(f"❌ 模型测试失败: {model_id}, 错误: {error_msg}")
-            return jsonify({
-                "success": False,
-                "error": f"连接测试失败: {error_msg}"
-            }), 400
-            
-    except Exception as e:
-        logger.error(f"测试模型失败: {str(e)}")
-        return jsonify({"success": False, "error": str(e)}), 500
+    start = time.monotonic()
+    try:
+        _, answer, usage, _ = request_model(
+            model, prompt, image_items, data.get('enable_reasoning') is True, timeout=min(TIMEOUT, 60)
+        )
+        if not answer:
+            return jsonify(success=False, error='模型未返回可显示的回答，请检查输出上限或思考模式'), 502
+        return jsonify(
+            success=True, response=answer, latency=round(time.monotonic() - start, 2),
+            tokens={"prompt": usage['prompt_tokens'], "completion": usage['completion_tokens'], "total": usage['total_tokens']},
+        )
+    except Exception as error:
+        error_message = str(error)
+        if model['api_key']:
+            error_message = error_message.replace(model['api_key'], '[已隐藏]')
+        if image_items:
+            error_message = error_message.replace(image_items[0]['url'], '[图片]')
+        logger.warning("模型 %s 测试失败: %s", model_id, error_message[:1000])
+        return jsonify(success=False, error=f'模型调用失败：{error_message[:500]}'), 502
 
 
-# ==================== 安全认证API ====================
+# ==================== 安全认证和 OCS 接入 ====================
+
+@app.route('/api/auth/status', methods=['GET'])
+def auth_status():
+    return jsonify(
+        auth_enabled=True,
+        setup_required=security_manager.setup_required,
+        setup_available=setup_is_local(),
+        admin_configured=bool(security_manager.credentials.get('key_hash')),
+        answer_configured=security_manager.has_active_answer_tokens(),
+    )
+
+
+@app.route('/api/auth/setup', methods=['POST'])
+def setup_auth():
+    if not setup_is_local():
+        return jsonify(error='首次设置请从服务所在电脑的 localhost 打开网页，或通过 OCS_ADMIN_TOKEN 初始化'), 403
+    data = request.get_json(silent=True)
+    try:
+        security_manager.setup(data.get('token') if isinstance(data, dict) else None)
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+    except OSError:
+        logger.exception('无法保存管理密码')
+        return jsonify(error='无法保存管理密码，请检查文件权限'), 500
+    return jsonify(success=True), 201
+
 
 @app.route('/api/auth/verify', methods=['POST'])
 def verify_auth():
-    """验证API密钥是否有效"""
-    try:
-        data = request.get_json()
-        api_key = data.get('api_key', '')
-        
-        if not api_key:
-            return jsonify({"valid": False, "error": "缺少API密钥"}), 400
-        
-        # 验证密钥
-        is_valid = security_manager.verify_key(api_key)
-        
-        if is_valid:
-            return jsonify({"valid": True})
-        else:
-            return jsonify({"valid": False, "error": "密钥无效"}), 403
-    except Exception as e:
-        logger.error(f"验证密钥失败: {str(e)}")
-        return jsonify({"valid": False, "error": str(e)}), 500
+    data = request.get_json(silent=True)
+    token = data.get('api_key') if isinstance(data, dict) else None
+    if token is not None and not isinstance(token, str):
+        return jsonify(valid=False, error='管理密码格式无效'), 400
+    failure = security_manager.authenticate(token or get_request_token(), 'admin')
+    if failure:
+        body, status = failure
+        return jsonify(valid=False, **body), status
+    return jsonify(valid=True)
 
 
 @app.route('/api/auth/update-key', methods=['POST'])
 @require_auth
 def update_secret_key():
-    """更新访问密钥（需要旧密钥认证）"""
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(success=False, error='无效的请求数据'), 400
     try:
-        data = request.get_json()
-        old_key = data.get('old_key', '')
-        new_key = data.get('new_key', '')
-        
-        if not old_key or not new_key:
-            return jsonify({"success": False, "error": "缺少必要参数"}), 400
-        
-        # 更新密钥
-        success, message = security_manager.update_key(old_key, new_key)
-        
-        if success:
-            return jsonify({"success": True, "message": message})
-        else:
-            return jsonify({"success": False, "error": message}), 400
-    except Exception as e:
-        logger.error(f"更新密钥失败: {str(e)}")
-        return jsonify({"success": False, "error": str(e)}), 500
+        security_manager.change_token(data.get('new_key'), 'admin', current_token=get_request_token())
+    except ValueError as error:
+        return jsonify(success=False, error=str(error)), 400
+    except OSError:
+        logger.exception('无法保存管理密码')
+        return jsonify(success=False, error='无法保存管理密码，请检查文件权限'), 500
+    return jsonify(success=True, message='管理密码已更新')
 
 
-@app.route('/api/auth/status', methods=['GET'])
-def auth_status():
-    """获取认证状态（不需要密钥，用于检查是否启用了认证）"""
-    return jsonify({
-        "auth_enabled": True,
-        "message": "此服务需要API密钥才能访问敏感接口"
-    })
+@app.route('/api/auth/answer-token', methods=['PUT'])
+@require_auth
+def set_answer_token():
+    data = request.get_json(silent=True)
+    try:
+        security_manager.change_token(data.get('token') if isinstance(data, dict) else None, 'answer',
+                                      current_token=get_request_token())
+    except ValueError as error:
+        return jsonify(success=False, error=str(error)), 400
+    except OSError:
+        logger.exception('无法保存答题令牌')
+        return jsonify(success=False, error='无法保存答题令牌，请检查文件权限'), 500
+    return jsonify(success=True)
+
+
+@app.route('/api/auth/answer-tokens', methods=['GET', 'POST'])
+@require_auth
+def manage_answer_tokens():
+    if request.method == 'GET':
+        return jsonify(tokens=security_manager.list_answer_tokens())
+
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error='需要 JSON 请求对象'), 400
+    try:
+        record, secret = security_manager.save_answer_token(data)
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+    except OSError:
+        logger.exception('无法创建答题令牌')
+        return jsonify(error='无法保存答题令牌，请检查文件权限'), 500
+    return jsonify(answer_token=record, token=secret), 201
+
+
+@app.route('/api/auth/answer-tokens/<token_id>', methods=['PATCH', 'DELETE'])
+@require_auth
+def manage_answer_token(token_id):
+    try:
+        if request.method == 'DELETE':
+            security_manager.delete_answer_token(token_id)
+            return jsonify(success=True)
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify(error='需要 JSON 请求对象'), 400
+        record, secret = security_manager.save_answer_token(data, token_id)
+        result = {'answer_token': record}
+        if secret is not None:
+            result['token'] = secret
+        return jsonify(result)
+    except KeyError:
+        return jsonify(error='答题令牌不存在'), 404
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+    except OSError:
+        logger.exception('无法更新答题令牌')
+        return jsonify(error='无法更新答题令牌，请检查文件权限'), 500
+
+
+@app.route('/api/ocs/config', methods=['POST'])
+@require_auth
+def export_ocs_config():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error='无效的请求数据'), 400
+    token = data.get('token')
+    token_id = data.get('token_id')
+    matched_id = security_manager.find_answer_token(token)
+    if matched_id is None or (token_id is not None and matched_id != token_id):
+        return jsonify(error='令牌不匹配或已停用，请检查后重试'), 400
+
+    name = data.get('name', 'OCS AI 题库')
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80 or not name.isprintable():
+        return jsonify(error='题库名称需要 1 到 80 个字符'), 400
+
+    base = http_url(data.get('base_url'))
+    if not base or base.query:
+        return jsonify(error='请输入服务的 HTTP 或 HTTPS 地址'), 400
+    origin = f'{base.scheme}://{base.netloc}'
+    base_path = base.path.rstrip('/')
+    url = origin + base_path
+    if not base_path.endswith('/api/answer'):
+        url += '/api/answer'
+
+    wrapper = {
+        "name": name.strip(),
+        "url": url,
+        "method": "post",
+        "type": "GM_xmlhttpRequest",
+        "responseType": "json",
+        "headers": {"Content-Type": "application/json", "X-API-Key": token},
+        "data": {
+            "question": {"handler": "return (env) => env.title || ''"},
+            "options": {"handler": "return (env) => env.options || ''"},
+            "type": {"handler": "return (env) => env.type || 'single'"},
+            "images": {"handler": "return (env) => Array.isArray(env.images) ? env.images : []"},
+            "suggestion_title": {"handler": "return (env) => env.suggestion_title || ''"},
+            "suggestion_options": {"handler": "return (env) => env.suggestion_options || ''"},
+        },
+        "handler": "return (res) => res.success && Array.isArray(res.ocs_format) ? res.ocs_format : []",
+    }
+    return jsonify(config=[wrapper])
 
 
 # ==================== Vue SPA 静态文件服务 ====================
@@ -3864,7 +4231,7 @@ def serve_spa(path):
         response = make_response('', 200)
         response.headers['Content-Type'] = 'text/plain; charset=utf-8'
         response.headers['X-Service'] = 'OCS AI Answerer'
-        response.headers['X-Version'] = '3.1.0'
+        response.headers['X-Version'] = SERVICE_VERSION
         
         try:
             client_timestamp = int(timestamp) / 1000
@@ -3887,8 +4254,7 @@ def serve_spa(path):
     if not os.path.exists(dist_dir) or not os.path.exists(index_file):
         return jsonify({
             "error": "前端应用未构建",
-            "message": "请先构建前端应用：cd frontend && npm install && npm run build",
-            "note": "或者使用旧版HTML界面，访问 /config_legacy"
+            "message": "请先构建前端应用：cd frontend && npm ci && npm run build"
         }), 503
     
     # 返回 Vue 应用的 index.html
@@ -3908,6 +4274,8 @@ def serve_spa(path):
 @app.route('/config_legacy', methods=['GET'])
 def config_panel_legacy():
     """配置管理面板 (旧版HTML)"""
+    if (Path(__file__).parent / 'dist' / 'index.html').exists():
+        return redirect('/settings')
     html_file = os.path.join(os.path.dirname(__file__), 'config_panel.html')
     
     try:
@@ -3928,6 +4296,8 @@ def config_panel_legacy():
 @app.route('/viewer_legacy', methods=['GET'])
 def viewer_legacy():
     """答题记录可视化页面 (旧版HTML)"""
+    if (Path(__file__).parent / 'dist' / 'index.html').exists():
+        return redirect('/viewer')
     html_file = os.path.join(os.path.dirname(__file__), 'ocs_answers_viewer.html')
     
     try:
@@ -3962,6 +4332,8 @@ def viewer_legacy():
 @app.route('/docs_legacy', methods=['GET'])
 def api_docs_legacy():
     """API文档页面 (旧版HTML)"""
+    if (Path(__file__).parent / 'dist' / 'index.html').exists():
+        return redirect('/docs')
     html_file = os.path.join(os.path.dirname(__file__), 'api_docs.html')
     
     try:
@@ -3981,60 +4353,12 @@ def api_docs_legacy():
 
 if __name__ == '__main__':
     runtime = custom_model_manager.get_runtime_summary()
-    ready_types = "、".join(runtime.get('ready_question_types', [])) or "无"
-    model_info = f"已配置模型 {runtime.get('model_count', 0)} 个 / 已启用 {runtime.get('enabled_model_count', 0)} 个"
-    model_detail = f"可答题型: {ready_types}"
-    
-    print(f"""
-    ╔═══════════════════════════════════════════════════════════╗
-    ║       OCS智能答题API服务 - 多模型支持版本 v3.0              ║
-    ╠═══════════════════════════════════════════════════════════╣
-    ║  � Vue3 前端: http://{HOST}:{PORT}/                    
-    ║  📊 数据可视化: http://{HOST}:{PORT}/viewer             
-    ║  📖 API文档: http://{HOST}:{PORT}/docs                  
-    ╠═══════════════════════════════════════════════════════════╣
-    ║  接口地址: http://{HOST}:{PORT}/api/answer              
-    ║  健康检查: http://{HOST}:{PORT}/api/health              
-    ║  配置查询: http://{HOST}:{PORT}/api/config              
-    ║  CSV数据: http://{HOST}:{PORT}/api/csv                  
-    ║  延迟测试: http://{HOST}:{PORT}/?t=时间戳 (HEAD/GET)    
-    ╠═══════════════════════════════════════════════════════════╣
-    ║  当前模式: {model_info:<48s}║
-    ║  {'  ' + model_detail if model_detail else '':<60s}║
-    ║  思考模式: {'✅ 已启用' if ENABLE_REASONING else '❌ 未启用':<40s}║
-    ║  多选题思考: {'✅ 自动启用' if AUTO_REASONING_FOR_MULTIPLE else '❌ 关闭':<38s}║
-    ║  图片题思考: {'✅ 自动启用' if AUTO_REASONING_FOR_IMAGES else '❌ 关闭':<38s}║
-    ║  支持题型: 单选、多选、判断、填空                        ║
-    ╠═══════════════════════════════════════════════════════════╣
-    ║  💡 旧版HTML: http://{HOST}:{PORT}/config_legacy         
-    ╚═══════════════════════════════════════════════════════════╝
-    """)
-    
-    if not runtime.get('can_answer_any'):
-        print("\n" + "="*80)
-        print("❌ 当前没有可用的答题模型")
-        if runtime.get('init_error'):
-            print(f"错误信息: {runtime.get('init_error')}")
-        print("\n💡 解决方案:")
-        print("   1. 打开 Web 模型管理页面")
-        print("   2. 为内置预设或自定义模型填写 API 密钥")
-        print("   3. 启用至少一个模型")
-        print("   4. 为题型设置模型映射（图片题需要多模态模型）")
-        print("="*80 + "\n")
-    else:
-        print("✅ 服务启动成功！\n")
-        print("💡 当前状态:")
-        print(f"   🔧 已配置模型: {runtime.get('model_count', 0)}")
-        print(f"   ✅ 已启用模型: {runtime.get('enabled_model_count', 0)}")
-        print(f"   📝 可答题型: {ready_types}")
-        print(f"   🖼️  多模态模型: {'已配置' if runtime.get('has_multimodal_model') else '未配置'}\n")
-    
-    # 检查前端是否已构建
-    dist_dir = os.path.join(os.path.dirname(__file__), 'dist')
-    if not os.path.exists(dist_dir):
-        print("⚠️  警告: 前端应用未构建")
-        print("   访问 Web 界面需要先构建前端：")
-        print("   执行: build_frontend.bat")
-        print("   或访问旧版界面: http://{}:{}/config_legacy\n".format(HOST, PORT))
-    
+    browser_host = 'localhost' if HOST in ('0.0.0.0', '::') else HOST
+    logger.info("OCS 题库工作台：http://%s:%s/", browser_host, PORT)
+    if security_manager.setup_required:
+        logger.info("打开本机工作台，设置自己的管理密码。")
+    if not runtime['can_answer_any']:
+        logger.info("%s", runtime['init_error'])
+    if not (Path(__file__).parent / 'dist' / 'index.html').exists():
+        logger.warning("请先在 frontend 目录执行 npm ci 和 npm run build。")
     app.run(host=HOST, port=PORT, debug=DEBUG)

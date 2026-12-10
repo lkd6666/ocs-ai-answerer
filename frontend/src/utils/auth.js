@@ -1,35 +1,35 @@
-/**
- * 认证工具 - 管理API密钥
- */
+const ADMIN_STORAGE = 'ocs_admin_token'
+const ANSWER_STORAGE = 'ocs_answer_token'
 
-const API_KEY_STORAGE = 'ocs_api_key'
+export const getApiKey = () => sessionStorage.getItem(ADMIN_STORAGE) || ''
+export const saveApiKey = (key) => sessionStorage.setItem(ADMIN_STORAGE, key)
+const answerStorageKey = id => ANSWER_STORAGE + ':' + id
 
-/**
- * 保存API密钥到本地存储
- */
-export function saveApiKey(key) {
-  if (key) {
-    localStorage.setItem(API_KEY_STORAGE, key)
-  }
+export function getAnswerToken(id) {
+  return sessionStorage.getItem(answerStorageKey(id))
+    || (id === 'default' ? sessionStorage.getItem(ANSWER_STORAGE) : '')
+    || ''
 }
 
-/**
- * 获取存储的API密钥
- */
-export function getApiKey() {
-  return localStorage.getItem(API_KEY_STORAGE) || ''
+export function saveAnswerToken(id, token) {
+  sessionStorage.setItem(answerStorageKey(id), token)
+  if (id === 'default') sessionStorage.removeItem(ANSWER_STORAGE)
 }
 
-/**
- * 清除API密钥
- */
+export function removeAnswerToken(id) {
+  sessionStorage.removeItem(answerStorageKey(id))
+  if (id === 'default') sessionStorage.removeItem(ANSWER_STORAGE)
+}
+
 export function clearApiKey() {
-  localStorage.removeItem(API_KEY_STORAGE)
+  sessionStorage.removeItem(ADMIN_STORAGE)
+  sessionStorage.removeItem(ANSWER_STORAGE)
+  for (const key of Object.keys(sessionStorage)) {
+    if (key.startsWith(ANSWER_STORAGE + ':')) sessionStorage.removeItem(key)
+  }
+  localStorage.removeItem('ocs_api_key')
 }
 
-/**
- * 检查是否已有密钥
- */
-export function hasApiKey() {
-  return !!getApiKey()
+export function generateToken() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(24)), byte => byte.toString(16).padStart(2, '0')).join('')
 }

@@ -1,0 +1,10 @@
+**
+!requirements.txt
+!ocs_ai_answerer_advanced.py
+!frontend/
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/index.html
+!frontend/vite.config.js
+!frontend/src/
+!frontend/src/**

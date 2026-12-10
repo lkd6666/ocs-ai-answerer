@@ -1,1166 +1,457 @@
 <template>
-  <div class="model-manager">
-    <el-card class="header-card">
-      <template #header>
-        <div class="card-header">
-          <span class="title">
-            <el-icon><Grid /></el-icon>
-            自定义模型管理
-          </span>
-          <el-button type="primary" @click="showAddDialog" :icon="Plus">
-            添加模型
-          </el-button>
+  <div>
+    <div class="page-intro">
+      <div><h1>模型管理</h1><p>设置模型的输入能力和思考参数，测试调用并配置答题顺序。</p></div>
+      <el-button tag="router-link" :to="addModelsPage" type="primary" :icon="Plus">添加模型</el-button>
+    </div>
+
+    <div class="model-tabs" aria-label="模型管理页面">
+      <RouterLink :to="modelsPage()" :class="{ active: tab === 'models' }">模型列表 <span>{{ modelList.length }}</span></RouterLink>
+      <RouterLink :to="modelsPage('routing')" :class="{ active: tab === 'routing' }">题型路由</RouterLink>
+    </div>
+    <el-alert v-if="error" :title="error" type="error" :closable="false" class="model-error" />
+
+    <section v-if="tab === 'models'" v-loading="loading" class="panel model-panel">
+      <div class="model-toolbar">
+        <el-input v-model="search" :prefix-icon="Search" clearable placeholder="搜索模型名称或标识" aria-label="搜索模型" />
+        <el-select v-model="providerFilter" aria-label="筛选供应商">
+          <el-option label="全部供应商" value="all" />
+          <el-option v-for="provider in providerList" :key="provider.id" :label="provider.name" :value="provider.id" />
+        </el-select>
+        <el-select v-model="filter" aria-label="筛选模型状态">
+          <el-option label="全部状态" value="all" />
+          <el-option label="可用模型" value="ready" />
+          <el-option label="暂不可用" value="unavailable" />
+        </el-select>
+      </div>
+
+      <div v-if="filteredModels.length" class="model-list">
+        <article v-for="model in filteredModels" :key="model.id" class="model-row">
+          <span class="model-icon"><el-icon><component :is="model.is_multimodal ? Picture : Cpu" /></el-icon></span>
+          <div class="model-identity">
+            <div class="model-title">
+              <h2>{{ model.name }}</h2>
+              <span v-if="model.is_builtin" class="model-label">预设</span>
+            </div>
+            <code>{{ model.model_name }}</code>
+            <span class="model-provider">{{ model.provider_name || '未关联供应商' }}</span>
+          </div>
+          <div class="model-capabilities">
+            <span class="model-label">{{ model.is_multimodal ? '文本 + 图片' : '文本' }}</span>
+            <span v-if="model.supports_reasoning" class="model-label">思考</span>
+          </div>
+          <span :class="['model-status', model.status.tone]"><i></i>{{ model.status.label }}</span>
+          <div class="model-actions">
+            <button class="text-button" @click="editModel(model)">编辑</button>
+            <button class="text-button" :disabled="!canTest(model)" @click="openTest(model)">测试</button>
+            <button class="icon-button remove" :aria-label="'删除 ' + model.name" title="删除模型" @click="removeModel(model)"><el-icon><Delete /></el-icon></button>
+          </div>
+        </article>
+      </div>
+      <el-empty v-else-if="!loading && !error" :description="modelList.length ? '没有符合条件的模型' : '在供应商页面为同一连接添加多个模型'" :image-size="85" />
+    </section>
+
+    <section v-else class="panel routing-panel" v-loading="loading">
+      <div class="panel-head"><div><h2>题型路由</h2><p>按顺序调用模型，前一个调用失败时尝试下一个。图片题先查图片路由，再查原题型下的视觉模型。</p></div></div>
+      <div class="routing-tabs">
+        <button v-for="type in types" :key="type.id" :class="{ active: selectedType === type.id }" @click="selectedType = type.id">
+          {{ type.label }}
+        </button>
+      </div>
+
+      <div class="routing-content">
+        <div class="routing-controls">
+          <el-select v-model="addId" aria-label="选择加入路由的模型" placeholder="选择要加入的模型" :disabled="!eligible.length">
+            <el-option v-for="model in eligible" :key="model.id" :value="model.id" :label="model.name + ' · ' + model.provider_name" />
+          </el-select>
+          <el-button :icon="Plus" :disabled="!addId" @click="appendRoute">加入顺序</el-button>
         </div>
-      </template>
-      <el-alert 
-        title="提示" 
-        type="info" 
-        :closable="false"
-        show-icon
-      >
-        在这里管理自定义AI模型，为不同题型指定特定模型，并精确控制每个模型的参数。
-      </el-alert>
-    </el-card>
-
-    <!-- 模型列表 -->
-    <el-card class="models-card">
-      <el-tabs v-model="activeTab" type="border-card">
-        <el-tab-pane label="模型列表" name="models">
-          <div class="toolbar">
-            <el-input
-              v-model="searchQuery"
-              placeholder="搜索模型名称或ID"
-              :prefix-icon="Search"
-              style="width: 300px; margin-right: 10px;"
-              clearable
-            />
-            <el-switch
-              v-model="showEnabledOnly"
-              active-text="仅显示启用的"
-              @change="loadModels"
-            />
-          </div>
-
-          <el-table
-            :data="filteredModels"
-            style="width: 100%; margin-top: 20px;"
-            v-loading="loading"
-          >
-            <el-table-column label="状态" width="80" align="center">
-              <template #default="{ row }">
-                <el-tag :type="row.enabled ? 'success' : 'info'" size="small">
-                  {{ row.enabled ? '启用' : '禁用' }}
-                </el-tag>
-              </template>
-            </el-table-column>
-
-            <el-table-column label="模型名称" min-width="180">
-              <template #default="{ row }">
-                <div>
-                  <strong>{{ row.name }}</strong>
-                  <el-tag v-if="row.is_builtin" type="info" size="small" style="margin-left: 8px;">
-                    内置预设
-                  </el-tag>
-                  <div style="color: #909399; font-size: 12px;">
-                    ID: {{ row.id }}
-                  </div>
-                  <div v-if="row.is_builtin" style="color: #E6A23C; font-size: 11px; margin-top: 2px;">
-                    <el-icon><InfoFilled /></el-icon> 可直接编辑或删除
-                  </div>
-                </div>
-              </template>
-            </el-table-column>
-
-            <el-table-column label="提供商" width="120">
-              <template #default="{ row }">
-                <el-tag size="small">{{ row.provider }}</el-tag>
-              </template>
-            </el-table-column>
-
-            <el-table-column label="模型" min-width="180">
-              <template #default="{ row }">
-                <el-text truncated>{{ row.model_name }}</el-text>
-              </template>
-            </el-table-column>
-
-            <el-table-column label="特性" width="180">
-              <template #default="{ row }">
-                <el-tag v-if="row.is_multimodal" type="success" size="small" style="margin-right: 5px;">
-                  <el-icon><Picture /></el-icon> 多模态
-                </el-tag>
-                <el-tag v-if="row.supports_reasoning" type="warning" size="small">
-                  <el-icon><ChatDotRound /></el-icon> 思考
-                </el-tag>
-              </template>
-            </el-table-column>
-
-            <el-table-column label="Token限制" width="100" align="center">
-              <template #default="{ row }">
-                {{ row.max_tokens }}
-              </template>
-            </el-table-column>
-
-            <el-table-column label="操作" width="240" fixed="right">
-              <template #default="{ row }">
-                <el-button link type="primary" size="small" @click="viewModel(row)">
-                  <el-icon><View /></el-icon> 查看
-                </el-button>
-                <el-button link type="primary" size="small" @click="testModel(row)">
-                  <el-icon><VideoPlay /></el-icon> 测试
-                </el-button>
-                <el-button
-                  link
-                  type="primary"
-                  size="small"
-                  @click="editModel(row)"
-                >
-                  <el-icon><Edit /></el-icon> 编辑
-                </el-button>
-                
-                <el-button
-                  link
-                  type="danger"
-                  size="small"
-                  @click="deleteModel(row)"
-                >
-                  <el-icon><Delete /></el-icon> 删除
-                </el-button>
-              </template>
-            </el-table-column>
-          </el-table>
-        </el-tab-pane>
-
-        <el-tab-pane label="题型映射" name="mapping">
-          <el-alert 
-            title="题型映射说明" 
-            type="info" 
-            :closable="false"
-            style="margin-bottom: 20px;"
-          >
-            为不同题型指定使用的模型。系统会按列表顺序优先使用靠前的模型，支持自动故障转移。
-          </el-alert>
-
-          <div v-for="(config, type) in questionTypeMappings" :key="type" class="type-mapping">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-              <h3 style="margin: 0;">{{ getTypeName(type) }}</h3>
-              <div style="display: flex; align-items: center; gap: 8px;">
-                <el-switch
-                  v-model="config.enable_reasoning"
-                  @change="saveTypeMapping(type)"
-                  :disabled="hasNativeReasoner(config.models) || !canEnableReasoning(config.models)"
-                >
-                  <template #active-action>
-                    <el-icon style="font-size: 12px;"><ChatDotRound /></el-icon>
-                  </template>
-                </el-switch>
-                <span style="font-size: 13px; color: #909399;">
-                  {{ config.enable_reasoning ? '启用思考' : '普通模式' }}
-                </span>
-                <el-tooltip v-if="hasNativeReasoner(config.models)" content="所有模型都是原生思考模型，自动启用思考" placement="top">
-                  <el-icon style="color: #67c23a;"><CircleCheckFilled /></el-icon>
-                </el-tooltip>
-                <el-tooltip v-else-if="!canEnableReasoning(config.models) && config.models.length > 0" content="所选模型均不支持思考模式" placement="top">
-                  <el-icon style="color: #f56c6c;"><WarningFilled /></el-icon>
-                </el-tooltip>
-              </div>
+        <ol v-if="activeRoute.models.length" class="routing-list">
+          <li v-for="(id, index) in activeRoute.models" :key="id">
+            <span class="route-position">{{ index + 1 }}</span>
+            <div><strong>{{ models[id]?.name || id }}</strong><small>{{ models[id]?.provider_name }}</small><small v-if="!isReady(models[id])" :class="modelStatus(models[id]).tone">{{ modelStatus(models[id]).label }}</small></div>
+            <div class="route-actions">
+              <button class="icon-button" :disabled="index === 0" aria-label="上移模型" @click="move(index, -1)"><el-icon><ArrowUp /></el-icon></button>
+              <button class="icon-button" :disabled="index === activeRoute.models.length - 1" aria-label="下移模型" @click="move(index, 1)"><el-icon><ArrowDown /></el-icon></button>
+              <button class="icon-button" aria-label="从路由移除" @click="activeRoute.models.splice(index, 1)"><el-icon><Close /></el-icon></button>
             </div>
-            <el-select
-              v-model="config.models"
-              multiple
-              placeholder="选择模型（可多选，按优先级排序）"
-              style="width: 100%;"
-              @change="saveTypeMapping(type)"
-            >
-              <el-option
-                v-for="model in enabledModelsList"
-                :key="model.id"
-                :label="`${model.name} (${model.id})`"
-                :value="model.id"
-                :disabled="type === 'image' && !model.is_multimodal"
-              >
-                <div style="display: flex; align-items: center; justify-content: space-between;">
-                  <span :style="{ opacity: (type === 'image' && !model.is_multimodal) ? 0.5 : 1 }">
-                    {{ model.name }}
-                  </span>
-                  <div style="display: flex; gap: 4px;">
-                    <el-tag v-if="model.is_multimodal" type="success" size="small">
-                      <el-icon style="vertical-align: middle;"><Picture /></el-icon>
-                      多模态
-                    </el-tag>
-                    <el-tag v-else type="info" size="small">
-                      <el-icon style="vertical-align: middle;"><Document /></el-icon>
-                      文本
-                    </el-tag>
-                    <el-tag v-if="model.supports_reasoning" type="warning" size="small">
-                      <el-icon style="vertical-align: middle;"><ChatDotRound /></el-icon>
-                      思考
-                    </el-tag>
-                  </div>
-                </div>
-              </el-option>
+          </li>
+        </ol>
+        <p v-else class="route-empty">此题型还没有指定模型。</p>
+        <div class="route-footer">
+          <el-checkbox v-model="activeRoute.enable_reasoning">为此题型启用思考</el-checkbox>
+          <el-button type="primary" :loading="savingRoute" @click="saveRoute">保存{{ types.find(type => type.id === selectedType).label }}路由</el-button>
+        </div>
+      </div>
+    </section>
+
+    <el-drawer v-model="editorOpen" title="编辑模型" size="min(100vw, 560px)"
+      :close-on-click-modal="!saving" :close-on-press-escape="!saving" :show-close="!saving">
+      <el-alert v-if="editorError" :title="editorError" type="error" :closable="false" class="model-error" />
+      <el-form id="model-form" :model="form" label-position="top" :disabled="saving" @submit.prevent="saveModel">
+        <div class="field-grid">
+          <el-form-item label="所属供应商" class="field-wide" required>
+            <el-select v-model="form.provider_id" filterable>
+              <el-option v-for="provider in providerList" :key="provider.id" :label="provider.name" :value="provider.id" />
             </el-select>
-            <div class="mapping-tip">
-              <el-icon><InfoFilled /></el-icon>
-              {{ getTypeTip(type) }}
+            <p v-if="formProtocol" class="hint">{{ protocols[formProtocol] }}</p>
+          </el-form-item>
+          <el-form-item label="显示名称" class="field-wide" required><el-input v-model="form.name" placeholder="例如 DeepSeek Flash" /></el-form-item>
+          <el-form-item label="模型标识" class="field-wide" required>
+            <el-input v-model="form.model_name" placeholder="供应商给出的模型 ID" />
+          </el-form-item>
+          <el-form-item label="输出上限（可选）">
+            <el-input-number v-model="form.max_tokens" :min="1" :precision="0" controls-position="right"
+              :placeholder="formProtocol === 'anthropic_messages' ? '自动设置' : '上游默认'" />
+          </el-form-item>
+        </div>
+        <fieldset class="model-switches">
+          <legend>能力与状态</legend>
+          <el-checkbox v-model="form.enabled">启用模型</el-checkbox>
+          <el-checkbox v-model="form.is_multimodal">支持图片输入</el-checkbox>
+          <el-checkbox v-model="form.supports_reasoning">支持思考</el-checkbox>
+        </fieldset>
+        <Transition name="reveal">
+          <div v-if="form.supports_reasoning" class="reveal-content">
+            <div>
+              <el-form-item v-if="nativeProtocol" label="思考强度（可选）" class="reasoning-fields">
+                <el-input v-model="form.reasoning_param_value" placeholder="留空使用模型默认值" />
+                <p class="hint">{{ nativeProtocol }}</p>
+              </el-form-item>
+              <div v-else class="field-grid reasoning-fields">
+                <el-form-item label="思考参数名"><el-input v-model="form.reasoning_param_name" placeholder="reasoning_effort" /></el-form-item>
+                <el-form-item label="思考参数值"><el-input v-model="form.reasoning_param_value" placeholder="medium" /></el-form-item>
+                <p class="hint field-wide">官方 DeepSeek 和 Responses API 使用对应的思考参数。兼容网关可以按其文档填写参数名和值。</p>
+              </div>
             </div>
           </div>
-        </el-tab-pane>
-      </el-tabs>
-    </el-card>
-
-    <!-- 添加/编辑模型对话框 -->
-    <el-dialog
-      v-model="dialogVisible"
-      :title="isEdit ? '编辑模型' : '添加模型'"
-      width="700px"
-      :close-on-click-modal="false"
-    >
-      <el-form
-        ref="modelFormRef"
-        :model="modelForm"
-        :rules="formRules"
-        label-width="120px"
-      >
-        <el-form-item label="模型ID" prop="model_id" v-if="!isEdit">
-          <el-input v-model="modelForm.model_id" placeholder="唯一标识符，如: gpt4_vision" />
-          <div class="form-tip">模型的唯一标识符，添加后不可修改</div>
-        </el-form-item>
-
-        <el-form-item label="显示名称" prop="name">
-          <el-input v-model="modelForm.name" placeholder="如: GPT-4 Vision" />
-        </el-form-item>
-
-        <el-form-item label="提供商" prop="provider">
-          <el-select v-model="modelForm.provider" style="width: 100%;">
-            <el-option label="OpenAI 兼容" value="openai" />
-            <el-option label="自定义" value="custom" />
-          </el-select>
-        </el-form-item>
-
-        <el-form-item label="API协议" prop="api_protocol">
-          <el-select v-model="modelForm.api_protocol" style="width: 100%;">
-            <el-option label="自动识别（推荐）" value="openai_compat" />
-            <el-option label="OpenAI Responses API" value="responses" />
-            <el-option label="Chat Completions 兼容" value="chat_completions" />
-          </el-select>
-          <div class="form-tip">
-            OpenAI 官方模型建议优先使用 Responses API；DeepSeek、豆包及大多数兼容网关继续使用 Chat Completions。
-          </div>
-        </el-form-item>
-
-        <el-form-item label="API密钥" prop="api_key">
-          <el-input
-            v-model="modelForm.api_key"
-            type="password"
-            placeholder="sk-..."
-            show-password
-          />
-        </el-form-item>
-
-        <el-form-item label="API基础URL" prop="base_url">
-          <el-input v-model="modelForm.base_url" placeholder="https://api.example.com/v1" />
-          <div class="form-tip">API的基础URL，通常以/v1结尾</div>
-        </el-form-item>
-
-        <el-form-item label="模型名称" prop="model_name">
-          <el-input v-model="modelForm.model_name" placeholder="gpt-4-vision-preview" />
-          <div class="form-tip">实际调用时使用的模型名称</div>
-        </el-form-item>
-
-        <el-divider content-position="left">模型特性</el-divider>
-
-        <el-form-item label="多模态支持">
-          <el-switch v-model="modelForm.is_multimodal" />
-          <div class="form-tip">是否支持图片输入（多模态模型）</div>
-        </el-form-item>
-
-        <el-form-item label="思考模式">
-          <el-switch v-model="modelForm.supports_reasoning" />
-          <div class="form-tip">
-            <el-icon><InfoFilled /></el-icon>
-            是否支持深度推理/思考模式（如DeepSeek Reasoner）
-          </div>
-        </el-form-item>
-
-        <!-- 思考模式参数配置 -->
-        <el-collapse v-if="modelForm.supports_reasoning" style="margin-bottom: 20px;">
-          <el-collapse-item name="reasoning">
-            <template #title>
-              <span class="collapse-title">
-                <el-icon><ChatDotRound /></el-icon>
-                思考模式参数配置
-              </span>
-            </template>
-            <el-alert
-              type="info"
-              :closable="false"
-              style="margin-bottom: 15px;"
-            >
-              <div style="font-size: 12px;">
-                不同的模型可能使用不同的参数名称和值。请根据模型的API文档配置。
-              </div>
-            </el-alert>
-
-            <el-row :gutter="20">
-              <el-col :span="12">
-                <el-form-item label="参数名称" prop="reasoning_param_name">
-                  <el-input
-                    v-model="modelForm.reasoning_param_name"
-                    placeholder="reasoning_effort"
-                  />
-                  <div class="form-tip">
-                    <el-icon><InfoFilled /></el-icon>
-                    API请求中的参数名称
-                  </div>
-                </el-form-item>
-              </el-col>
-              <el-col :span="12">
-                <el-form-item label="参数值" prop="reasoning_param_value">
-                  <el-input
-                    v-model="modelForm.reasoning_param_value"
-                    placeholder="medium"
-                  />
-                  <div class="form-tip">
-                    <el-icon><InfoFilled /></el-icon>
-                    参数的具体值
-                  </div>
-                </el-form-item>
-              </el-col>
-            </el-row>
-
-            <el-alert
-              type="warning"
-              :closable="false"
-            >
-              <div style="font-size: 12px;">
-                <strong>常见配置示例：</strong>
-                <ul style="margin: 5px 0; padding-left: 20px;">
-                  <li><strong>DeepSeek/豆包：</strong> 参数名=<code>reasoning_effort</code>，值=<code>low/medium/high</code></li>
-                  <li><strong>OpenAI Responses：</strong> 参数名可保留 <code>reasoning_effort</code>，系统会自动转换为 <code>reasoning.effort</code>，值支持 <code>minimal/low/medium/high/xhigh</code></li>
-                  <li><strong>Claude Thinking：</strong> 参数名=<code>thinking</code>，值=<code>enabled</code></li>
-                  <li><strong>自定义模型：</strong> 请参考模型的API文档</li>
-                </ul>
-                <div style="margin-top: 10px;">
-                  <strong>注意：</strong>OpenAI 官方最新推理模型建议选择 Responses API；旧兼容接口和第三方网关仍可继续使用现有参数。
-                </div>
-              </div>
-            </el-alert>
-          </el-collapse-item>
-        </el-collapse>
-
-        <el-divider content-position="left">Token参数</el-divider>
-
-        <el-alert
-          type="info"
-          :closable="false"
-          style="margin-bottom: 20px;"
-        >
-          <template #title>
-            <el-icon><InfoFilled /></el-icon>
-            参数说明
-          </template>
-          <div style="font-size: 13px; line-height: 1.6;">
-            <p><strong>最大Tokens</strong>: 控制生成内容的最大长度（100-100000）</p>
-            <p><strong>Temperature</strong>: 控制输出的随机性（0-2）。值越低越确定，越高越有创造性。推荐0.1-0.3</p>
-            <p><strong>Top-P</strong>: 核采样参数（0-1）。控制输出的多样性。推荐0.9-0.95</p>
-          </div>
-        </el-alert>
-
-        <el-row :gutter="20">
-          <el-col :span="12">
-            <el-form-item label="最大Tokens" prop="max_tokens">
-              <el-input-number
-                v-model="modelForm.max_tokens"
-                :min="100"
-                :max="100000"
-                :step="100"
-                style="width: 100%;"
-              />
-              <div class="form-tip">
-                <el-icon><InfoFilled /></el-icon>
-                单次生成的最大token数量，影响回答长度和成本
-              </div>
-            </el-form-item>
-          </el-col>
-          <el-col :span="12">
-            <el-form-item label="Temperature" prop="temperature">
-              <el-input-number
-                v-model="modelForm.temperature"
-                :min="0"
-                :max="2"
-                :step="0.1"
-                :precision="1"
-                style="width: 100%;"
-              />
-              <div class="form-tip">
-                <el-icon><InfoFilled /></el-icon>
-                0=确定性输出，2=高度随机。答题推荐0.1
-              </div>
-            </el-form-item>
-          </el-col>
-        </el-row>
-
-        <el-row :gutter="20">
-          <el-col :span="12">
-            <el-form-item label="Top-P" prop="top_p">
-              <el-input-number
-                v-model="modelForm.top_p"
-                :min="0"
-                :max="1"
-                :step="0.05"
-                :precision="2"
-                style="width: 100%;"
-              />
-              <div class="form-tip">
-                <el-icon><InfoFilled /></el-icon>
-                核采样阈值，控制输出多样性。推荐0.95
-              </div>
-            </el-form-item>
-          </el-col>
-          <el-col :span="12">
-            <el-form-item label="启用状态">
-              <el-switch v-model="modelForm.enabled" />
-              <div class="form-tip">
-                <el-icon><InfoFilled /></el-icon>
-                禁用后该模型不会被使用
-              </div>
-            </el-form-item>
-          </el-col>
-        </el-row>
+        </Transition>
       </el-form>
-
       <template #footer>
-        <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" @click="saveModel" :loading="saving">
-          {{ isEdit ? '保存' : '添加' }}
-        </el-button>
+        <el-button :disabled="saving" @click="editorOpen = false">取消</el-button>
+        <el-button type="primary" :loading="saving" native-type="submit" form="model-form">保存模型</el-button>
       </template>
-    </el-dialog>
+    </el-drawer>
 
-    <!-- 查看模型详情对话框 -->
-    <el-dialog
-      v-model="viewDialogVisible"
-      :title="`模型详情 - ${viewingModel?.name || ''}`"
-      width="700px"
-    >
-      <div v-if="viewingModel" class="model-detail">
-        <el-descriptions :column="2" border>
-          <el-descriptions-item label="模型ID">
-            {{ viewingModel.id }}
-          </el-descriptions-item>
-          <el-descriptions-item label="模型类型">
-            <el-tag v-if="viewingModel.is_builtin" type="info" size="small">内置预设</el-tag>
-            <el-tag v-else type="success" size="small">自定义模型</el-tag>
-          </el-descriptions-item>
-          <el-descriptions-item label="显示名称">
-            {{ viewingModel.name }}
-          </el-descriptions-item>
-          <el-descriptions-item label="提供商">
-            {{ viewingModel.provider }}
-          </el-descriptions-item>
-          <el-descriptions-item label="API协议" :span="2">
-            {{ viewingModel.api_protocol || 'openai_compat' }}
-          </el-descriptions-item>
-          <el-descriptions-item label="API基础URL" :span="2">
-            {{ viewingModel.base_url }}
-          </el-descriptions-item>
-          <el-descriptions-item label="模型名称" :span="2">
-            {{ viewingModel.model_name }}
-          </el-descriptions-item>
-          <el-descriptions-item label="API密钥" :span="2">
-            <el-text type="info">{{ viewingModel.api_key }}</el-text>
-          </el-descriptions-item>
-          <el-descriptions-item label="多模态支持">
-            <el-tag v-if="viewingModel.is_multimodal" type="success" size="small">
-              <el-icon><Picture /></el-icon> 支持
-            </el-tag>
-            <el-tag v-else type="info" size="small">不支持</el-tag>
-          </el-descriptions-item>
-          <el-descriptions-item label="思考模式">
-            <el-tag v-if="viewingModel.supports_reasoning" type="warning" size="small">
-              <el-icon><ChatDotRound /></el-icon> 支持
-            </el-tag>
-            <el-tag v-else type="info" size="small">不支持</el-tag>
-          </el-descriptions-item>
-          <el-descriptions-item label="最大Tokens">
-            {{ viewingModel.max_tokens }}
-          </el-descriptions-item>
-          <el-descriptions-item label="Temperature">
-            {{ viewingModel.temperature }}
-          </el-descriptions-item>
-          <el-descriptions-item label="Top-P">
-            {{ viewingModel.top_p }}
-          </el-descriptions-item>
-          <el-descriptions-item label="启用状态">
-            <el-switch :model-value="viewingModel.enabled" disabled />
-          </el-descriptions-item>
-          <el-descriptions-item label="创建时间" :span="2">
-            {{ formatDate(viewingModel.created_at) }}
-          </el-descriptions-item>
-          <el-descriptions-item label="更新时间" :span="2">
-            {{ formatDate(viewingModel.updated_at) }}
-          </el-descriptions-item>
-        </el-descriptions>
-
-        <el-alert
-          v-if="viewingModel.is_builtin"
-          type="warning"
-          :closable="false"
-          style="margin-top: 20px;"
-        >
-          <template #title>
-            <el-icon><InfoFilled /></el-icon>
-            内置预设说明
-          </template>
-          此模型是系统提供的初始预设模板。你可以直接编辑、测试、删除，也可以把它当作普通模型继续使用。
-        </el-alert>
-      </div>
-
-      <template #footer>
-        <el-button @click="viewDialogVisible = false">关闭</el-button>
-        <el-button type="primary" @click="editFromView">
-          编辑配置
-        </el-button>
-      </template>
-    </el-dialog>
-
-    <!-- 测试模型对话框 -->
-    <el-dialog
-      v-model="testDialogVisible"
-      title="测试模型连接"
-      width="600px"
-    >
-      <el-form label-width="100px">
-        <el-form-item label="测试提示词">
-          <el-input
-            v-model="testPrompt"
-            type="textarea"
-            :rows="3"
-            placeholder="输入测试提示词，如：你好，请介绍一下你自己"
-          />
+    <el-dialog v-model="testOpen" :title="'测试 ' + (testModel?.name || '')" width="560px">
+      <el-form label-position="top" @submit.prevent="runTest">
+        <el-form-item label="测试提示词"><el-input v-model="testPrompt" type="textarea" :rows="3" /></el-form-item>
+        <el-form-item v-if="testModel?.is_multimodal" label="测试图片（可选）">
+          <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" :key="testInstance" @change="selectImage" />
         </el-form-item>
+        <el-checkbox v-if="testModel?.supports_reasoning" v-model="testReasoning">启用思考</el-checkbox>
       </el-form>
-
-      <div v-if="testResult" class="test-result">
-        <el-alert
-          :title="testResult.success ? '连接成功！' : '连接失败'"
-          :type="testResult.success ? 'success' : 'error'"
-          :closable="false"
-          show-icon
-        >
-          <template v-if="testResult.success">
-            <div><strong>延迟:</strong> {{ testResult.latency }}秒</div>
-            <div><strong>Token使用:</strong> 输入{{ testResult.tokens.prompt }} + 输出{{ testResult.tokens.completion }} = {{ testResult.tokens.total }}</div>
-            <div style="margin-top: 10px;"><strong>模型响应:</strong></div>
-            <el-input
-              type="textarea"
-              :rows="4"
-              :model-value="testResult.response"
-              readonly
-              style="margin-top: 5px;"
-            />
-          </template>
-          <div v-else>
-            {{ testResult.error }}
-          </div>
-        </el-alert>
+      <el-alert v-if="testError" :title="testError" type="error" :closable="false" class="test-result" />
+      <div v-if="testResult" class="test-result result-box">
+        <strong>调用成功 · {{ testResult.latency }} 秒 · {{ testResult.tokens.total == null ? '未提供总 Token' : testResult.tokens.total + ' tokens' }}</strong>
+        <p>{{ testResult.response }}</p>
       </div>
-
       <template #footer>
-        <el-button @click="testDialogVisible = false">关闭</el-button>
-        <el-button type="primary" @click="runTest" :loading="testing">
-          开始测试
-        </el-button>
+        <el-button @click="testOpen = false">关闭</el-button>
+        <el-button type="primary" :loading="testing" @click="runTest">运行测试</el-button>
       </template>
     </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { Cpu, Picture, Plus, Search } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import {
-  Plus, Search, Edit, Delete, VideoPlay, Grid,
-  Picture, ChatDotRound, InfoFilled, View, Document,
-  CircleCheckFilled, WarningFilled
-} from '@element-plus/icons-vue'
-import axios from 'axios'
-import { getApiKey, hasApiKey } from '../utils/auth'
+import api, { errorMessage } from '../utils/axios'
+import { protocols } from '../utils/providers'
 
-// API基础配置
-const API_BASE = window.location.origin
-
-// 认证检查
-const showAuthDialog = ref(false)
-
-// 检查是否需要认证
-if (!hasApiKey()) {
-  ElMessage.warning('请先在配置管理页面进行身份认证')
-  setTimeout(() => {
-    window.location.href = '/#/config'
-  }, 2000)
+const route = useRoute()
+const router = useRouter()
+const tab = computed(() => route.query.tab === 'routing' ? 'routing' : 'models')
+const nativeProtocols = {
+  anthropic_messages: '可填 low、medium 或 high。支持手动预算的模型也可填写 token 数。',
+  gemini_generate_content: '可填模型支持的思考等级。Gemini 2.5 也可填写 token 预算。',
 }
-
-// 数据状态
-const loading = ref(false)
-const saving = ref(false)
-const testing = ref(false)
+const types = [
+  { id: 'single', label: '单选题' }, { id: 'multiple', label: '多选题' },
+  { id: 'judgement', label: '判断题' }, { id: 'completion', label: '填空题' }, { id: 'image', label: '图片题' },
+]
+const selectedType = ref('single')
 const models = ref({})
-const questionTypeModels = ref({})
-const activeTab = ref('models')
-const searchQuery = ref('')
-const showEnabledOnly = ref(false)
-
-// 对话框状态
-const dialogVisible = ref(false)
-const viewDialogVisible = ref(false)
-const testDialogVisible = ref(false)
-const isEdit = ref(false)
-const modelFormRef = ref(null)
-const viewingModel = ref(null)
-
-// 表单数据
-const modelForm = ref({
-  model_id: '',
-  name: '',
-  provider: 'openai',
-  api_protocol: 'openai_compat',
-  api_key: '',
-  base_url: '',
-  model_name: '',
-  is_multimodal: false,
-  max_tokens: 2000,
-  temperature: 0.1,
-  top_p: 0.95,
-  supports_reasoning: false,
-  reasoning_param_name: 'reasoning_effort',
-  reasoning_param_value: 'medium',
-  enabled: true
+const providers = ref({})
+const providerList = computed(() => Object.entries(providers.value).map(([id, provider]) => ({ id, ...provider })))
+const providerFilter = computed({
+  get: () => typeof route.query.provider === 'string' ? route.query.provider : 'all',
+  set: value => router.replace({ query: { ...route.query, provider: value === 'all' ? undefined : value } }),
 })
-
-// 测试相关
-const testingModelId = ref('')
-const testPrompt = ref('你好，请用一句话介绍你自己')
-const testResult = ref(null)
-
-// 表单验证规则
-const formRules = {
-  model_id: [{ required: true, message: '请输入模型ID', trigger: 'blur' }],
-  name: [{ required: true, message: '请输入显示名称', trigger: 'blur' }],
-  provider: [{ required: true, message: '请选择提供商', trigger: 'change' }],
-  api_protocol: [{ required: true, message: '请选择API协议', trigger: 'change' }],
-  api_key: [{ required: true, message: '请输入API密钥', trigger: 'blur' }],
-  base_url: [{ required: true, message: '请输入API基础URL', trigger: 'blur' }],
-  model_name: [{ required: true, message: '请输入模型名称', trigger: 'blur' }]
+const modelsPage = tab => ({ path: '/models', query: { ...route.query, tab } })
+const addModelsPage = computed(() => {
+  const id = providers.value[providerFilter.value] ? providerFilter.value
+    : providerList.value.length === 1 ? providerList.value[0].id : undefined
+  return { path: '/providers', query: { provider: id, action: id ? 'models' : undefined, setup: route.query.setup } }
+})
+const routing = reactive(Object.fromEntries(types.map(type => [type.id, { models: [], enable_reasoning: false }])))
+const activeRoute = computed(() => routing[selectedType.value])
+const search = ref('')
+const filter = ref('all')
+const loading = ref(true)
+const savingRoute = ref(false)
+const addId = ref('')
+const error = ref('')
+const modelList = computed(() => Object.entries(models.value)
+  .map(([id, model]) => ({ id, ...model, status: modelStatus(model) }))
+  .sort((a, b) => Number(b.is_builtin || false) - Number(a.is_builtin || false) || a.name.localeCompare(b.name)))
+const isReady = model => !!model?.available
+const canTest = model => model.provider_enabled && model.base_url && (!model.auth_required || model.api_key_configured)
+function modelStatus(model) {
+  if (!model?.enabled) return { label: '已停用' }
+  if (!model.provider_name) return { label: '缺少供应商', tone: 'status-warning' }
+  if (!model.provider_enabled) return { label: '供应商已停用' }
+  if (!model.base_url) return { label: '缺少地址', tone: 'status-warning' }
+  if (!model.available) return { label: '缺少密钥', tone: 'status-warning' }
+  return { label: '可用', tone: 'status-success' }
 }
-
-// 题型映射配置
-const questionTypeMappings = ref({
-  single: { models: [], enable_reasoning: false },
-  multiple: { models: [], enable_reasoning: true },
-  judgement: { models: [], enable_reasoning: false },
-  completion: { models: [], enable_reasoning: false },
-  image: { models: [], enable_reasoning: false }
-})
-
-// 计算属性
+const eligible = computed(() => modelList.value.filter(model =>
+  isReady(model) && (selectedType.value !== 'image' || model.is_multimodal) && !activeRoute.value.models.includes(model.id)))
 const filteredModels = computed(() => {
-  const modelsList = Object.entries(models.value).map(([id, config]) => ({
-    id,
-    ...config
-  }))
-
-  let filtered = modelsList
-
-  if (searchQuery.value) {
-    const query = searchQuery.value.toLowerCase()
-    filtered = filtered.filter(m =>
-      m.id.toLowerCase().includes(query) ||
-      m.name.toLowerCase().includes(query)
-    )
-  }
-
-  return filtered
-})
-
-const enabledModelsList = computed(() => {
-  return Object.entries(models.value)
-    .filter(([_, config]) => config.enabled)
-    .map(([id, config]) => ({
-      id,
-      ...config
-    }))
-})
-
-const sanitizeTypeModels = (type, modelIds) => {
-  const ids = Array.isArray(modelIds) ? modelIds : []
-  if (type !== 'image') {
-    return ids
-  }
-
-  return ids.filter(id => {
-    const model = models.value[id]
-    return model && model.is_multimodal
+  const input = search.value.trim().toLowerCase()
+  return modelList.value.filter(model => {
+    const matches = !input || [model.name, model.model_name, model.id].some(value => value.toLowerCase().includes(input))
+    const matchesProvider = providerFilter.value === 'all' || model.provider_id === providerFilter.value
+    const matchesStatus = filter.value === 'all' || isReady(model) === (filter.value === 'ready')
+    return matches && matchesProvider && matchesStatus
   })
-}
+})
+watch(selectedType, () => { addId.value = ''; error.value = '' })
 
-const applySanitizedTypeMappings = (showMessage = false) => {
-  let removedCount = 0
-
-  Object.keys(questionTypeMappings.value).forEach(type => {
-    const currentModels = Array.isArray(questionTypeMappings.value[type]?.models)
-      ? questionTypeMappings.value[type].models
-      : []
-    const sanitizedModels = sanitizeTypeModels(type, currentModels)
-    removedCount += currentModels.length - sanitizedModels.length
-    questionTypeMappings.value[type].models = sanitizedModels
-  })
-
-  if (showMessage && removedCount > 0) {
-    ElMessage.warning('已自动移除图片题中的非多模态模型')
-  }
-}
-
-// 方法
-const loadModels = async () => {
+async function load() {
   loading.value = true
+  error.value = ''
   try {
-    const response = await axios.get(`${API_BASE}/api/models`, {
-      headers: { 'X-API-Key': getApiKey() },
-      params: { enabled_only: showEnabledOnly.value }
-    })
-
-    if (response.data.success) {
-      models.value = response.data.models
-      questionTypeModels.value = response.data.question_type_models
-
-      // 初始化映射配置（兼容新旧格式）
-      Object.keys(questionTypeMappings.value).forEach(type => {
-        const config = questionTypeModels.value[type]
-        if (config && typeof config === 'object' && !Array.isArray(config)) {
-          // 新格式：{ models: [...], enable_reasoning: true/false }
-          questionTypeMappings.value[type].models = config.models || []
-          questionTypeMappings.value[type].enable_reasoning = config.enable_reasoning || false
-        } else if (Array.isArray(config)) {
-          // 旧格式：直接是数组
-          questionTypeMappings.value[type].models = config
-          questionTypeMappings.value[type].enable_reasoning = false
-        } else {
-          // 空配置
-          questionTypeMappings.value[type].models = []
-          questionTypeMappings.value[type].enable_reasoning = false
-        }
-      })
-
-      applySanitizedTypeMappings(true)
+    const [{ data }, { data: providerData }] = await Promise.all([api.get('/api/models'), api.get('/api/providers')])
+    models.value = data.models
+    providers.value = providerData.providers
+    for (const type of types) {
+      const mapping = data.question_type_models[type.id]
+      if (mapping) routing[type.id] = { models: [...mapping.models], enable_reasoning: mapping.enable_reasoning }
     }
-  } catch (error) {
-    ElMessage.error('加载模型列表失败: ' + (error.response?.data?.error || error.message))
+  } catch (failure) {
+    error.value = errorMessage(failure)
   } finally {
     loading.value = false
   }
 }
 
-const showAddDialog = () => {
-  isEdit.value = false
-  modelForm.value = {
-    model_id: '',
-    name: '',
-    provider: 'openai',
-    api_protocol: 'openai_compat',
-    api_key: '',
-    base_url: '',
-    model_name: '',
-    is_multimodal: false,
-    max_tokens: 2000,
-    temperature: 0.1,
-    top_p: 0.95,
-    supports_reasoning: false,
-    reasoning_param_name: 'reasoning_effort',
-    reasoning_param_value: 'medium',
-    enabled: true
-  }
-  dialogVisible.value = true
+function appendRoute() {
+  if (eligible.value.some(model => model.id === addId.value)) activeRoute.value.models.push(addId.value)
+  addId.value = ''
 }
 
-const viewModel = (model) => {
-  viewingModel.value = model
-  viewDialogVisible.value = true
+function move(index, direction) {
+  const sequence = activeRoute.value.models
+  const target = index + direction
+  if (target < 0 || target >= sequence.length) return
+  const [model] = sequence.splice(index, 1)
+  sequence.splice(target, 0, model)
 }
 
-const editFromView = () => {
-  if (viewingModel.value) {
-    viewDialogVisible.value = false
-    editModel(viewingModel.value)
-  }
-}
-
-const formatDate = (dateString) => {
-  if (!dateString) return '-'
+async function saveRoute() {
+  error.value = ''
+  savingRoute.value = true
+  const type = selectedType.value
   try {
-    const date = new Date(dateString)
-    return date.toLocaleString('zh-CN', {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit'
+    const { data } = await api.put('/api/models/question-types/' + type, {
+      model_ids: activeRoute.value.models, enable_reasoning: activeRoute.value.enable_reasoning,
     })
-  } catch (e) {
-    return dateString
+    ElMessage.success(data.message || '题型路由已保存')
+  } catch (failure) {
+    error.value = errorMessage(failure)
+  } finally {
+    savingRoute.value = false
   }
 }
 
-const editModel = async (model) => {
-  try {
-    const response = await axios.get(`${API_BASE}/api/models/${model.id}`, {
-      headers: { 'X-API-Key': getApiKey() }
-    })
+const newForm = () => ({
+  name: '', model_name: '', provider_id: '',
+  max_tokens: null, enabled: true, is_multimodal: false, supports_reasoning: false,
+  reasoning_param_name: 'reasoning_effort', reasoning_param_value: 'medium',
+})
+const form = ref(newForm())
+const formProtocol = computed(() => providers.value[form.value.provider_id]?.api_protocol)
+const nativeProtocol = computed(() => nativeProtocols[formProtocol.value])
+const editorOpen = ref(false)
+const editingId = ref('')
+const saving = ref(false)
+const editorError = ref('')
 
-    const fullModel = response.data.model
-    isEdit.value = true
-    modelForm.value = {
-      model_id: model.id,
-      name: fullModel.name,
-      provider: fullModel.provider,
-      api_protocol: fullModel.api_protocol || 'openai_compat',
-      api_key: fullModel.api_key || '',
-      base_url: fullModel.base_url,
-      model_name: fullModel.model_name,
-      is_multimodal: fullModel.is_multimodal,
-      max_tokens: fullModel.max_tokens,
-      temperature: fullModel.temperature,
-      top_p: fullModel.top_p,
-      supports_reasoning: fullModel.supports_reasoning,
-      reasoning_param_name: fullModel.reasoning_param_name || 'reasoning_effort',
-      reasoning_param_value: fullModel.reasoning_param_value || 'medium',
-      enabled: fullModel.enabled
-    }
-    dialogVisible.value = true
-  } catch (error) {
-    ElMessage.error('加载模型详情失败: ' + (error.response?.data?.error || error.message))
+function editModel(model) {
+  editingId.value = model.id
+  editorError.value = ''
+  form.value = newForm()
+  for (const key of Object.keys(form.value)) {
+    if (model[key] != null) form.value[key] = model[key]
   }
+  if (typeof form.value.reasoning_param_value !== 'string') {
+    form.value.reasoning_param_value = JSON.stringify(form.value.reasoning_param_value)
+  }
+  editorOpen.value = true
 }
 
-const saveModel = async () => {
+async function saveModel() {
+  if (saving.value) return
+  editorError.value = ''
+  const payload = { ...form.value, max_tokens: form.value.max_tokens ?? null }
+  payload.name = payload.name.trim()
+  payload.model_name = payload.model_name.trim()
+  if (!payload.name || !payload.model_name || !payload.provider_id) {
+    editorError.value = '请填写名称和模型标识，并选择供应商'
+    return
+  }
+  const reasoning = payload.reasoning_param_value.trim()
   try {
-    await modelFormRef.value.validate()
-
-    saving.value = true
-
-    const data = { ...modelForm.value }
-    const url = isEdit.value
-      ? `${API_BASE}/api/models/${modelForm.value.model_id}`
-      : `${API_BASE}/api/models`
-    const method = isEdit.value ? 'put' : 'post'
-
-    const response = await axios[method](url, data, {
-      headers: {
-        'X-API-Key': getApiKey(),
-        'Content-Type': 'application/json'
-      }
-    })
-
-    if (response.data.success) {
-      ElMessage.success(response.data.message || '操作成功')
-      dialogVisible.value = false
-      loadModels()
-    } else {
-      ElMessage.error(response.data.error || '操作失败')
-    }
-  } catch (error) {
-    if (error.response) {
-      ElMessage.error(error.response.data?.error || '操作失败')
-    }
+    payload.reasoning_param_value = nativeProtocol.value ? reasoning
+      : reasoning.startsWith('{') ? JSON.parse(reasoning) : reasoning || 'medium'
+  } catch {
+    editorError.value = '思考参数值包含无效的 JSON'
+    return
+  }
+  saving.value = true
+  try {
+    await api.put('/api/models/' + encodeURIComponent(editingId.value), payload)
+    editorOpen.value = false
+    ElMessage.success('模型配置已保存')
+    await load()
+  } catch (failure) {
+    editorError.value = errorMessage(failure)
   } finally {
     saving.value = false
   }
 }
 
-const deleteModel = async (model) => {
+async function removeModel(model) {
   try {
-    await ElMessageBox.confirm(
-      `确定要删除模型"${model.name}"吗？此操作不可恢复。`,
-      '删除确认',
-      {
-        confirmButtonText: '确定',
-        cancelButtonText: '取消',
-        type: 'warning'
-      }
-    )
-
-    const response = await axios.delete(`${API_BASE}/api/models/${model.id}`, {
-      headers: { 'X-API-Key': getApiKey() }
+    await ElMessageBox.confirm('此模型会从所有题型路由中移除。', '删除 ' + model.name, {
+      type: 'warning', cancelButtonText: '取消', confirmButtonText: '删除',
     })
-
-    if (response.data.success) {
-      ElMessage.success('删除成功')
-      loadModels()
-    }
-  } catch (error) {
-    if (error !== 'cancel') {
-      ElMessage.error('删除失败: ' + (error.response?.data?.error || error.message))
-    }
+  } catch { return }
+  try {
+    await api.delete('/api/models/' + encodeURIComponent(model.id))
+    ElMessage.success('模型已删除')
+    await load()
+  } catch (failure) {
+    error.value = errorMessage(failure)
   }
 }
 
-const testModel = (model) => {
-  testingModelId.value = model.id
+const testOpen = ref(false)
+const testModel = ref(null)
+const testPrompt = ref('')
+const testImage = ref(null)
+const testError = ref('')
+const testResult = ref(null)
+const testReasoning = ref(false)
+const testing = ref(false)
+const testInstance = ref(0)
+function openTest(model) {
+  testModel.value = model
+  testPrompt.value = '请用一句话介绍你自己。'
+  testImage.value = null
+  testError.value = ''
   testResult.value = null
-  testDialogVisible.value = true
+  testReasoning.value = false
+  testInstance.value += 1
+  testOpen.value = true
 }
 
-const runTest = async () => {
-  testing.value = true
+function selectImage(event) {
+  const [file] = event.target.files
+  testError.value = ''
+  testImage.value = null
+  if (!file) return
+  if (file.size > 8 * 1024 * 1024) {
+    event.target.value = ''
+    testError.value = '测试图片大小不能超过 8 MiB'
+    return
+  }
+  testImage.value = file
+  if (testPrompt.value === '请用一句话介绍你自己。') testPrompt.value = '请简要描述这张图片。'
+}
+
+function readImage(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result)
+    reader.onerror = reject
+    reader.readAsDataURL(file)
+  })
+}
+
+async function runTest() {
+  if (testing.value) return
+  const instance = testInstance.value
+  const modelId = testModel.value.id
+  testError.value = ''
   testResult.value = null
-
+  testing.value = true
   try {
-    const response = await axios.post(
-      `${API_BASE}/api/models/test/${testingModelId.value}`,
-      { test_prompt: testPrompt.value },
-      {
-        headers: {
-          'X-API-Key': getApiKey(),
-          'Content-Type': 'application/json'
-        }
-      }
-    )
-
-    testResult.value = response.data
-  } catch (error) {
-    testResult.value = {
-      success: false,
-      error: error.response?.data?.error || error.message
-    }
+    const payload = { test_prompt: testPrompt.value, enable_reasoning: testReasoning.value }
+    if (testImage.value) payload.image = await readImage(testImage.value)
+    const { data } = await api.post('/api/models/test/' + encodeURIComponent(modelId), payload)
+    if (testInstance.value === instance) testResult.value = data
+  } catch (failure) {
+    if (testInstance.value === instance) testError.value = errorMessage(failure, '测试失败，请检查图片或连接')
   } finally {
     testing.value = false
   }
 }
 
-const saveTypeMapping = async (type) => {
-  try {
-    questionTypeMappings.value[type].models = sanitizeTypeModels(
-      type,
-      questionTypeMappings.value[type].models
-    )
-
-    const response = await axios.put(
-      `${API_BASE}/api/models/question-types/${type}`,
-      { 
-        model_ids: questionTypeMappings.value[type].models,
-        enable_reasoning: questionTypeMappings.value[type].enable_reasoning
-      },
-      {
-        headers: {
-          'X-API-Key': getApiKey(),
-          'Content-Type': 'application/json'
-        }
-      }
-    )
-
-    if (response.data.success) {
-      ElMessage.success(`${getTypeName(type)}配置已保存`)
-    }
-  } catch (error) {
-    ElMessage.error('保存失败: ' + (error.response?.data?.error || error.message))
-  }
-}
-
-const hasNativeReasoner = (modelIds) => {
-  if (!modelIds || modelIds.length === 0) return false
-  
-  const nativeReasonerCount = modelIds.filter(id => {
-    const model = models.value[id]
-    return model && model.model_name && model.model_name.toLowerCase().includes('reasoner')
-  }).length
-  
-  const totalCount = modelIds.length
-  
-  // 只有当所有模型都是原生思考模型时才禁用开关
-  return nativeReasonerCount > 0 && nativeReasonerCount === totalCount
-}
-
-const canEnableReasoning = (modelIds) => {
-  if (!modelIds || modelIds.length === 0) return false
-  
-  // 检查是否有任何模型支持思考
-  return modelIds.some(id => {
-    const model = models.value[id]
-    return model && (
-      model.supports_reasoning || 
-      (model.model_name && model.model_name.toLowerCase().includes('reasoner'))
-    )
-  })
-}
-
-const getTypeName = (type) => {
-  const names = {
-    single: '单选题',
-    multiple: '多选题',
-    judgement: '判断题',
-    completion: '填空题',
-    image: '图片题'
-  }
-  return names[type] || type
-}
-
-const getTypeTip = (type) => {
-  const tips = {
-    single: '优先使用成本较低的模型',
-    multiple: '建议使用支持思考模式的模型',
-    judgement: '简单题型，使用基础模型即可',
-    completion: '根据填空复杂度选择合适的模型',
-    image: '必须使用支持多模态的模型'
-  }
-  return tips[type] || ''
-}
-
-// 生命周期
-onMounted(() => {
-  loadModels()
-})
+onMounted(load)
 </script>
 
 <style scoped>
-.model-manager {
-  padding: 20px;
-}
-
-.header-card {
-  margin-bottom: 20px;
-}
-
-.card-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.title {
-  font-size: 18px;
-  font-weight: 600;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.models-card {
-  margin-top: 20px;
-}
-
-.toolbar {
-  display: flex;
-  align-items: center;
-  margin-bottom: 10px;
-}
-
-.type-mapping {
-  margin-bottom: 30px;
-  padding: 20px;
-  background: #f5f7fa;
-  border-radius: 4px;
-}
-
-.dark .type-mapping {
-  background: #262727;
-}
-
-.type-mapping h3 {
-  margin: 0 0 15px 0;
-  font-size: 16px;
-  color: #303133;
-}
-
-.dark .type-mapping h3 {
-  color: #e5eaf3;
-}
-
-.mapping-tip {
-  margin-top: 10px;
-  font-size: 13px;
-  color: #606266;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.dark .mapping-tip {
-  color: #a8abb2;
-}
-
-.form-tip {
-  font-size: 12px;
-  color: #909399;
-  margin-top: 5px;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.collapse-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.dark .form-tip {
-  color: #a8abb2;
-}
-
-.el-alert p {
-  margin: 8px 0;
-}
-
-.el-alert p:first-child {
-  margin-top: 0;
-}
-
-.el-alert p:last-child {
-  margin-bottom: 0;
-}
-
-.el-alert ul {
-  margin: 5px 0;
-  padding-left: 20px;
-}
-
-.el-alert li {
-  margin: 4px 0;
-  line-height: 1.5;
-}
-
-.el-alert code {
-  background: rgba(0, 0, 0, 0.1);
-  padding: 2px 6px;
-  border-radius: 3px;
-  font-family: 'Courier New', monospace;
-  font-size: 12px;
-}
-
-.dark .el-alert code {
-  background: rgba(255, 255, 255, 0.1);
-}
-
-.test-result {
-  margin-top: 20px;
-}
-
-.model-detail {
-  max-height: 600px;
-  overflow-y: auto;
-}
-
-.model-detail :deep(.el-descriptions__label) {
-  font-weight: 500;
-  background: #f5f7fa;
-}
-
-.dark .model-detail :deep(.el-descriptions__label) {
-  background: #262727;
-}
-
-.model-detail :deep(.el-descriptions__content) {
-  word-break: break-all;
+.model-tabs, .routing-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+.model-tabs { margin-bottom: 13px; }
+.model-tabs a, .routing-tabs button { display: inline-flex; align-items: center; gap: 7px; background: transparent; border: 1px solid transparent; padding: 8px 11px; border-radius: var(--radius-control); color: var(--muted); cursor: pointer; }
+.model-tabs a.active, .routing-tabs button.active { background: var(--wash); color: var(--accent); font-weight: 700; }
+.model-tabs a span { font: 11px var(--mono); }
+.model-panel { padding: 0; overflow: hidden; }
+.model-toolbar { display: grid; grid-template-columns: minmax(0, 300px) minmax(120px, 175px) 125px; gap: 12px; padding: 16px; }
+.model-row { display: grid; grid-template-columns: auto minmax(140px, 1.5fr) minmax(130px, 1fr) 88px auto; align-items: center; gap: 13px; padding: 15px 17px; border-top: 1px solid var(--line); }
+.model-icon { display: grid; place-items: center; width: 39px; height: 39px; border-radius: var(--radius-panel); font-size: 19px; background: var(--wash); color: var(--accent); }
+.model-identity { min-width: 0; overflow-wrap: anywhere; }
+.model-title { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+.model-title h2 { font-size: 15px; }
+.model-identity code { font-size: 12px; color: var(--muted); }
+.model-provider { display: block; color: var(--muted); font-size: 12px; }
+.model-capabilities, .model-actions, .route-actions { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+.model-actions { gap: 12px; }
+.model-label { display: inline-block; white-space: nowrap; padding: 2px 6px; border-radius: 5px; background: var(--canvas); color: var(--muted); font-size: 11px; }
+.model-status { display: inline-flex; align-items: center; gap: 6px; color: var(--status-color, var(--muted)); font-size: 12px; white-space: nowrap; }
+.model-status i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.model-actions .text-button:disabled, .route-actions .icon-button:disabled { opacity: .42; cursor: default; text-decoration: none; }
+.remove { height: 29px; width: 29px; }
+.model-error { margin-bottom: 12px; }
+.model-switches { border: 1px solid var(--line); border-radius: var(--radius-panel); }
+.model-switches legend { color: var(--muted); }
+.reasoning-fields { margin-top: 13px; }
+.routing-tabs { border-bottom: 1px solid var(--line); padding-bottom: 11px; }
+.routing-content { padding-top: 17px; }
+.routing-controls { display: grid; grid-template-columns: minmax(0, 300px) auto; justify-content: start; gap: 8px; }
+.routing-list { list-style: none; padding: 0; margin: 13px 0; }
+.routing-list li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; padding: 9px; gap: 10px; border: 1px solid var(--line); border-radius: var(--radius-control); }
+.routing-list li + li { margin-top: 6px; }
+.routing-list small { margin-inline-start: 7px; color: var(--status-color, var(--muted)); }
+.route-position { display: grid; place-items: center; width: 26px; height: 26px; background: var(--wash); border-radius: 6px; color: var(--accent); font: 12px var(--mono); }
+.route-actions .icon-button { width: 29px; height: 29px; }
+.route-empty { color: var(--muted); }
+.route-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.test-result { margin-top: 15px; }
+.result-box { background: var(--wash); color: var(--ink); padding: 12px; border-radius: var(--radius-control); }
+.result-box p { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 1020px) { .model-row { grid-template-columns: auto minmax(125px, 1fr) 82px auto; } .model-capabilities { grid-column: 2; grid-row: 2; } }
+@media (max-width: 520px) {
+  .model-row { grid-template-columns: auto minmax(0, 1fr) auto; gap: 6px 9px; }
+  .model-status { grid-column: 3; grid-row: 1; justify-self: end; }
+  .model-actions { grid-column: 2 / -1; grid-row: 3; }
+  .model-toolbar { grid-template-columns: minmax(0, 1fr) 104px; padding: 11px; gap: 7px; }
+  .model-toolbar .el-input { grid-column: 1 / -1; }
+  .routing-controls { grid-template-columns: minmax(0, 1fr) auto; }
 }
 </style>

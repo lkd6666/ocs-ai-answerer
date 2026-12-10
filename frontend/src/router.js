@@ -1,43 +1,17 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import ConfigPanel from './components/ConfigPanel.vue'
-import DataViewer from './components/DataViewer.vue'
-import ApiDocs from './components/ApiDocs.vue'
-import ModelManager from './components/ModelManager.vue'
 
-const routes = [
-  {
-    path: '/',
-    redirect: '/config'
-  },
-  {
-    path: '/config',
-    name: 'Config',
-    component: ConfigPanel,
-    meta: { title: '配置管理', icon: 'Setting' }
-  },
-  {
-    path: '/models',
-    name: 'Models',
-    component: ModelManager,
-    meta: { title: '模型管理', icon: 'Grid' }
-  },
-  {
-    path: '/viewer',
-    name: 'Viewer',
-    component: DataViewer,
-    meta: { title: '数据可视化', icon: 'DataAnalysis' }
-  },
-  {
-    path: '/docs',
-    name: 'Docs',
-    component: ApiDocs,
-    meta: { title: 'API文档', icon: 'Document' }
-  }
-]
-
-const router = createRouter({
+export default createRouter({
   history: createWebHistory(),
-  routes
+  routes: [
+    { path: '/', redirect: '/config' },
+    { path: '/config', component: () => import('./components/ConfigPanel.vue'), meta: { title: '服务概览' } },
+    { path: '/setup', component: () => import('./components/SetupGuide.vue'), meta: { title: '配置引导' } },
+    { path: '/providers', component: () => import('./components/ProviderManager.vue'), meta: { title: '供应商管理' } },
+    { path: '/models', component: () => import('./components/ModelManager.vue'), meta: { title: '模型管理' } },
+    { path: '/ocs', component: () => import('./components/OcsConnect.vue'), meta: { title: 'OCS 接入' } },
+    { path: '/viewer', component: () => import('./components/DataViewer.vue'), meta: { title: '答题记录' } },
+    { path: '/settings', component: () => import('./components/ServerSettings.vue'), meta: { title: '服务设置' } },
+    { path: '/docs', component: () => import('./components/ApiDocs.vue'), meta: { title: '接口文档' } },
+    { path: '/:pathMatch(.*)*', redirect: '/config' },
+  ],
 })
-
-export default router
