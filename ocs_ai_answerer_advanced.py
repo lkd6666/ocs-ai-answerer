@@ -26,7 +26,7 @@ OCS脚本智能答题API - 多模型支持版本
     - CSV: 答题记录持久化
 
 作者：开源项目
-版本：v3.2.1
+版本：v3.2.2
 许可：MIT License
 """
 
@@ -186,7 +186,7 @@ HTTP_NOT_FOUND = 404
 HTTP_TOO_MANY_REQUESTS = 429
 HTTP_SERVER_ERROR = 500
 HTTP_SERVICE_UNAVAILABLE = 503
-SERVICE_VERSION = '3.2.1'
+SERVICE_VERSION = '3.2.2'
 
 # CSV文件列名（用于确保一致性）
 CSV_HEADERS = [
