@@ -4269,86 +4269,19 @@ def serve_spa(path):
         return jsonify({"error": f"加载前端应用失败: {str(e)}"}), 500
 
 
-# ==================== 旧版HTML页面路由(向后兼容) ====================
-
-@app.route('/config_legacy', methods=['GET'])
+@app.get('/config_legacy')
 def config_panel_legacy():
-    """配置管理面板 (旧版HTML)"""
-    if (Path(__file__).parent / 'dist' / 'index.html').exists():
-        return redirect('/settings')
-    html_file = os.path.join(os.path.dirname(__file__), 'config_panel.html')
-    
-    try:
-        if os.path.exists(html_file):
-            with open(html_file, 'r', encoding='utf-8') as f:
-                html_content = f.read()
-            
-            response = make_response(html_content)
-            response.headers['Content-Type'] = 'text/html; charset=utf-8'
-            return response
-        else:
-            return jsonify({"error": "配置面板文件不存在"}), 404
-    except Exception as e:
-        logger.error(f"加载配置面板失败: {str(e)}")
-        return jsonify({"error": f"加载配置面板失败: {str(e)}"}), 500
+    return redirect('/settings')
 
 
-@app.route('/viewer_legacy', methods=['GET'])
+@app.get('/viewer_legacy')
 def viewer_legacy():
-    """答题记录可视化页面 (旧版HTML)"""
-    if (Path(__file__).parent / 'dist' / 'index.html').exists():
-        return redirect('/viewer')
-    html_file = os.path.join(os.path.dirname(__file__), 'ocs_answers_viewer.html')
-    
-    try:
-        if os.path.exists(html_file):
-            with open(html_file, 'r', encoding='utf-8') as f:
-                html_content = f.read()
-            
-            # 修改HTML中的fetch路径，使其指向Flask API
-            html_content = html_content.replace(
-                "fetch('ocs_answers_log.csv')",
-                "fetch('/api/csv')"
-            )
-            html_content = html_content.replace(
-                'fetch("ocs_answers_log.csv")',
-                'fetch("/api/csv")'
-            )
-            html_content = html_content.replace(
-                '<script src="chart.js.min.js"></script>',
-                '<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>'
-            )
-            
-            response = make_response(html_content)
-            response.headers['Content-Type'] = 'text/html; charset=utf-8'
-            return response
-        else:
-            return jsonify({"error": "可视化页面文件不存在"}), 404
-    except Exception as e:
-        logger.error(f"加载可视化页面失败: {str(e)}")
-        return jsonify({"error": f"加载可视化页面失败: {str(e)}"}), 500
+    return redirect('/viewer')
 
 
-@app.route('/docs_legacy', methods=['GET'])
+@app.get('/docs_legacy')
 def api_docs_legacy():
-    """API文档页面 (旧版HTML)"""
-    if (Path(__file__).parent / 'dist' / 'index.html').exists():
-        return redirect('/docs')
-    html_file = os.path.join(os.path.dirname(__file__), 'api_docs.html')
-    
-    try:
-        if os.path.exists(html_file):
-            with open(html_file, 'r', encoding='utf-8') as f:
-                html_content = f.read()
-            
-            response = make_response(html_content)
-            response.headers['Content-Type'] = 'text/html; charset=utf-8'
-            return response
-        else:
-            return jsonify({"error": "API文档文件不存在"}), 404
-    except Exception as e:
-        logger.error(f"加载API文档失败: {str(e)}")
-        return jsonify({"error": f"加载API文档失败: {str(e)}"}), 500
+    return redirect('/docs')
 
 
 if __name__ == '__main__':
