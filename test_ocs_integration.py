@@ -1,3 +1,4 @@
+import csv
 import importlib
 import json
 import os
@@ -536,6 +537,21 @@ class OcsIntegrationTests(unittest.TestCase):
         self.assertTrue(parts[2]['text'].endswith('选项前文'))
         self.assertEqual(parts[3]['image_url']['url'], 'https://cdn.example.test/option.png?sign=123')
         self.assertTrue(parts[4]['text'].startswith('选项后文'))
+        listing = self.client.get('/api/csv', headers=self.admin, query_string={'search': '选择图片对应项'})
+        [record] = listing.json['data']
+        self.assertNotIn(PNG_DATA, listing.get_data(as_text=True))
+        detail_url = '/api/csv/detail/' + record['图文记录ID']
+        self.assertEqual(self.client.get(detail_url, headers=self.answer).status_code, 403)
+        detail = self.client.get(detail_url, headers=self.admin).json
+        self.assertEqual(detail['question'], [
+            {'type': 'text', 'text': '题目前文 '}, {'type': 'image', 'index': 0},
+            {'type': 'text', 'text': ' 题干后文'},
+        ])
+        self.assertEqual(detail['options'][1], [
+            {'type': 'text', 'text': '选项前文 '}, {'type': 'image', 'index': 1},
+            {'type': 'text', 'text': ' 选项后文'},
+        ])
+        self.assertEqual(detail['images'], [PNG_DATA, 'https://cdn.example.test/option.png?sign=123'])
         self.assertNotIn(PNG_DATA, (self.path / 'trace.log').read_text(encoding='utf-8'))
         self.assertEqual(self.client.get('/api/csv?date=custom&custom_date=2000-01-01',
                                          headers=self.admin).json['total'], 0)
@@ -671,3 +687,33 @@ class OcsIntegrationTests(unittest.TestCase):
         self.assertTrue(mixed_parts[2]['text'].startswith('后文'))
         self.assertTrue(mixed_parts[2]['text'].endswith('选项'))
         self.assertEqual(mixed_parts[3]['image_url']['url'], url)
+
+    def test_answer_details_preserve_old_rows_and_clear_with_csv(self):
+        self.configure_auth()
+        path = self.path / 'detail-migration.csv'
+        with patch.dict(os.environ, {'CSV_LOG_FILE': str(path)}):
+            with path.open('w', encoding='utf-8-sig', newline='') as stream:
+                writer = csv.writer(stream)
+                writer.writerow(['题目', '时间戳', '输入Token', '选项'])
+                writer.writerow(['旧题\r\n下一行', '2026-01-01 10:00:00', '0', 'A.甲 | B.乙'])
+            urls = ['https://cdn.example.test/a.png', PNG_DATA, 'https://cdn.example.test/extra.png']
+            question, options, images = self.service.collect_question_images(
+                '新题', ['甲', '乙'], urls,
+                '前 [图片2] 中 [图片1] 后 [图片2]', '甲\n乙 [图片1]',
+            )
+            detail = self.service.build_answer_detail(question, options, images)
+            self.service.save_to_csv('新题', ['甲', '乙'], '单选题', '甲', None, '甲', 0, 0, 'demo', False,
+                                     detail=detail)
+            new, old = self.client.get('/api/csv', headers=self.admin).json['data']
+            self.assertEqual(old['题目'], '旧题\r\n下一行')
+            self.assertEqual(old['输入Token'], '0')
+            self.assertEqual(old['输出Token'], '')
+            stored = self.client.get('/api/csv/detail/' + new['图文记录ID'], headers=self.admin).json
+            self.assertEqual([part.get('index') for part in stored['question'] if part['type'] == 'image'], [0, 1, 0])
+            self.assertEqual(stored['attachments'], [{'type': 'image', 'index': 2}])
+            self.assertEqual(stored['images'], [PNG_DATA, urls[0], urls[2]])
+            exported = self.client.get('/api/csv?export=true', headers=self.admin).json['data']
+            self.assertTrue(all('图文记录ID' not in row for row in exported))
+            self.assertEqual(self.client.post('/api/csv/clear', headers=self.admin).status_code, 200)
+            self.assertFalse(self.service.answer_detail_database(path).exists())
+            self.assertEqual(self.client.get('/api/csv/detail/' + new['图文记录ID'], headers=self.admin).status_code, 404)

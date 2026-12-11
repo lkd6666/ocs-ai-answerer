@@ -46,6 +46,7 @@ frontend - 副本/
 
 # CSV日志文件
 *.csv
+*.images.sqlite3*
 ocs_answers_log.csv
 ocs.user.js
 

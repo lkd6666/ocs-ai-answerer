@@ -39,11 +39,14 @@ import base64
 import copy
 import secrets
 import hashlib
+import io
 import json
 import logging
 import math
 import mimetypes
+import sqlite3
 import tempfile
+from contextlib import closing
 from datetime import datetime, timedelta
 from functools import wraps
 from collections import Counter
@@ -189,8 +192,9 @@ SERVICE_VERSION = '3.2.1'
 CSV_HEADERS = [
     '时间戳', '题型', '题目', '选项', '原始回答', '思考过程', 
     '处理后答案', 'AI耗时(秒)', '总耗时(秒)', '模型', '思考模式',
-    '输入Token', '输出Token', '总Token', '费用(元)', '提供商'
+    '输入Token', '输出Token', '总Token', '费用(元)', '提供商', '图文记录ID'
 ]
+answer_log_lock = RLock()
 
 # 题型映射常量
 QUESTION_TYPE_SINGLE = 'single'
@@ -212,9 +216,9 @@ REQUEST_TRACE_LOG_FILE = os.getenv('REQUEST_TRACE_LOG_FILE', 'ocs_request_trace.
 MAX_ANSWER_BODY = 48 * 1024 * 1024
 
 
-def write_file_atomically(path, content: str) -> None:
+def write_file_atomically(path, content: str, *, newline=None) -> None:
     path = Path(path)
-    with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False) as temp:
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', newline=newline, dir=path.parent, delete=False) as temp:
         temp_path = Path(temp.name)
         try:
             temp.write(content)
@@ -1871,7 +1875,6 @@ def build_multimodal_messages(prompt: str, image_items=None):
     content = []
     markers = {item['marker']: item for item in image_items if item.get('marker')}
     used_markers = set()
-    cursor = 0
 
     def append_text(text):
         if text.strip():
@@ -1880,15 +1883,12 @@ def build_multimodal_messages(prompt: str, image_items=None):
     def append_image(item):
         content.append({"type": "image_url", "image_url": {"url": item["url"]}})
 
-    if markers:
-        pattern = '|'.join(re.escape(marker) for marker in sorted(markers, key=len, reverse=True))
-        for match in re.finditer(pattern, prompt):
-            append_text(prompt[cursor:match.start()])
-            marker = match.group()
-            append_image(markers[marker])
-            used_markers.add(marker)
-            cursor = match.end()
-    append_text(prompt[cursor:])
+    for kind, value in split_image_content(prompt, markers):
+        if kind == 'image':
+            append_image(markers[value])
+            used_markers.add(value)
+        else:
+            append_text(value)
 
     for item in image_items:
         if item.get('marker') not in used_markers:
@@ -1899,6 +1899,47 @@ def build_multimodal_messages(prompt: str, image_items=None):
         {"role": "system", "content": "你是一个严谨的答题助手。根据题目、图片和选项严格按要求输出。"},
         {"role": "user", "content": content},
     ]
+
+
+def split_image_content(text, markers):
+    cursor = 0
+    if markers:
+        pattern = '|'.join(re.escape(marker) for marker in sorted(markers, key=len, reverse=True))
+        for match in re.finditer(pattern, text):
+            if match.start() > cursor:
+                yield 'text', text[cursor:match.start()]
+            yield 'image', match.group()
+            cursor = match.end()
+    if cursor < len(text):
+        yield 'text', text[cursor:]
+
+
+def build_answer_detail(question, options, image_items):
+    """保存模型输入中的题干、选项与附图，保留每次图片出现的位置。"""
+    markers = {item['marker']: item for item in image_items if item.get('marker')}
+    used = set()
+    sources = {}
+
+    def image_part(url):
+        index = sources.setdefault(url, len(sources))
+        return {'type': 'image', 'index': index}
+
+    def parts(text):
+        result = []
+        for kind, value in split_image_content(text, markers):
+            if kind == 'image':
+                result.append(image_part(markers[value]['url']))
+                used.add(value)
+            else:
+                result.append({'type': 'text', 'text': value})
+        return result
+
+    detail = {'question': parts(question), 'options': [parts(option) for option in options]}
+    detail['attachments'] = [
+        image_part(item['url']) for item in image_items if item.get('marker') not in used
+    ]
+    detail['images'] = list(sources)
+    return detail
 
 
 def infer_provider_from_model(model_id: str, model_config: Optional[Dict[str, Any]] = None) -> str:
@@ -2468,9 +2509,7 @@ def check_and_fix_csv_header(csv_file: str, correct_headers: List[str]) -> bool:
     Returns:
         bool: True表示表头正确或已成功修复，False表示修复失败
     
-    注意：
-        - 修复前会自动创建备份文件 (.backup)
-        - 对于列数不足的行，会填充默认值
+    修复前会自动创建备份文件 (.backup)。缺失字段按列名补空。
     """
     if not os.path.exists(csv_file):
         # 文件不存在，无需修复
@@ -2478,7 +2517,7 @@ def check_and_fix_csv_header(csv_file: str, correct_headers: List[str]) -> bool:
     
     try:
         # 读取当前表头
-        with open(csv_file, 'r', encoding='utf-8-sig') as f:
+        with open(csv_file, 'r', newline='', encoding='utf-8-sig') as f:
             reader = csv.reader(f)
             current_headers = next(reader, None)
             if current_headers is None:
@@ -2505,26 +2544,15 @@ def check_and_fix_csv_header(csv_file: str, correct_headers: List[str]) -> bool:
         shutil.copy2(csv_file, backup_file)
         logger.info(f"📋 已备份到: {backup_file}")
         
-        # 修复数据
-        fixed_rows = [correct_headers]  # 新表头
-        
-        for i, row in enumerate(rows[1:], start=2):  # 跳过旧表头
-            # 如果行的列数少于新表头，补充默认值
-            if len(row) < len(correct_headers):
-                missing_cols = len(correct_headers) - len(row)
-                # 补充默认值：0, 0, 0, 0.000000, ''
-                row.extend(['0'] * (missing_cols - 1) + [''])
-            elif len(row) > len(correct_headers):
-                # 如果列数过多，截断
-                row = row[:len(correct_headers)]
-            fixed_rows.append(row)
-        
-        # 写入修复后的文件
-        with open(csv_file, 'w', newline='', encoding='utf-8-sig') as f:
-            writer = csv.writer(f, quoting=csv.QUOTE_MINIMAL)
-            writer.writerows(fixed_rows)
-        
-        logger.info(f"✅ CSV文件表头修复完成，共处理 {len(fixed_rows)-1} 行数据")
+        buffer = io.StringIO(newline='')
+        writer = csv.writer(buffer, lineterminator='\n')
+        writer.writerow(correct_headers)
+        for row in rows[1:]:
+            previous = dict(zip(current_headers, row))
+            writer.writerow([previous.get(header, '') for header in correct_headers])
+        write_file_atomically(csv_file, '\ufeff' + buffer.getvalue(), newline='')
+
+        logger.info(f"✅ CSV文件表头修复完成，共处理 {len(rows) - 1} 行数据")
         return True
         
     except Exception as e:
@@ -2532,11 +2560,21 @@ def check_and_fix_csv_header(csv_file: str, correct_headers: List[str]) -> bool:
         return False
 
 
+def answer_detail_database(csv_file):
+    return Path(str(csv_file) + '.images.sqlite3')
+
+
+def save_answer_detail(database, detail_id, detail):
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute('CREATE TABLE IF NOT EXISTS details (id TEXT PRIMARY KEY, content TEXT NOT NULL)')
+        connection.execute('INSERT INTO details VALUES (?, ?)', (detail_id, json.dumps(detail, ensure_ascii=False)))
+
+
 def save_to_csv(question: str, options: List[str], q_type: str, raw_answer: str, 
                 reasoning: Optional[str], processed_answer: str, ai_time: float, 
                 total_time: float, model_name: str, reasoning_used: bool,
                 prompt_tokens: Optional[int] = None, completion_tokens: Optional[int] = None,
-                provider: str = '', total_tokens: Optional[int] = None):
+                provider: str = '', total_tokens: Optional[int] = None, detail=None):
     """
     保存答题记录到CSV文件
     
@@ -2557,66 +2595,46 @@ def save_to_csv(question: str, options: List[str], q_type: str, raw_answer: str,
     """
     csv_file = os.getenv('CSV_LOG_FILE', 'ocs_answers_log.csv')
     
-    # CSV表头
-    headers = [
-        '时间戳', '题型', '题目', '选项', '原始回答', '思考过程', 
-        '处理后答案', 'AI耗时(秒)', '总耗时(秒)', '模型', '思考模式',
-        '输入Token', '输出Token', '总Token', '费用(元)', '提供商'
-    ]
-    
-    # 检查并修复CSV文件表头（如果需要）
-    if os.path.exists(csv_file):
-        check_and_fix_csv_header(csv_file, headers)
-    
-    # 检查文件是否存在，如果不存在则创建并写入表头
-    file_exists = os.path.exists(csv_file)
-    
     try:
-        # 使用UTF-8 BOM编码，确保Excel可以正确显示中文
-        with open(csv_file, 'a', newline='', encoding='utf-8-sig') as f:
-            writer = csv.writer(f, quoting=csv.QUOTE_MINIMAL)
-            
-            # 如果文件不存在，写入表头
-            if not file_exists:
-                writer.writerow(headers)
-            
-            # 准备数据
-            timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-            options_str = ' | '.join(options) if options else ''
-            reasoning_str = reasoning if reasoning else ''
-            
-            # 计算费用（基于DeepSeek和豆包的官方价格）
-            # DeepSeek: 输入缓存命中0.2元/百万tokens，缓存未命中2元/百万tokens，输出3元/百万tokens
-            # 豆包-Seed-1.6: 推理输入0.8元/百万tokens，推理输出2元/百万tokens
-            # 注意：这里假设缓存未命中（实际应该根据缓存状态判断）
-            cost = ''
-            pricing = {'deepseek': (2.0, 3.0), 'doubao': (0.8, 2.0)}.get((provider or '').lower())
-            if pricing and prompt_tokens is not None and completion_tokens is not None:
-                cost = f"{(prompt_tokens * pricing[0] + completion_tokens * pricing[1]) / 1000000:.6f}"
-            
-            # 写入数据行（所有字段都会被正确转义）
-            row = [
-                timestamp,
-                q_type,
-                question,
-                options_str,
-                raw_answer,
-                reasoning_str,
-                processed_answer,
-                f"{ai_time:.2f}",
-                f"{total_time:.2f}",
-                model_name,
-                '是' if reasoning_used else '否',
-                prompt_tokens,
-                completion_tokens,
-                total_tokens,
-                cost,
-                provider.upper() if provider else ''
-            ]
-            
-            writer.writerow(row)
-            logger.debug(f"CSV记录已保存: {len(row)}个字段，思考过程长度: {len(reasoning_str)}")
-            
+        cost = ''
+        pricing = {'deepseek': (2.0, 3.0), 'doubao': (0.8, 2.0)}.get((provider or '').lower())
+        if pricing and prompt_tokens is not None and completion_tokens is not None:
+            cost = f"{(prompt_tokens * pricing[0] + completion_tokens * pricing[1]) / 1000000:.6f}"
+
+        with answer_log_lock:
+            if not check_and_fix_csv_header(csv_file, CSV_HEADERS):
+                return
+            path = Path(csv_file)
+            needs_header = not path.exists() or path.stat().st_size == 0
+            detail_id = ''
+            database = answer_detail_database(path)
+            if detail:
+                try:
+                    detail_id = secrets.token_hex(16)
+                    save_answer_detail(database, detail_id, detail)
+                except sqlite3.Error:
+                    logger.exception("保存答题记录图片失败")
+                    detail_id = ''
+
+            try:
+                with path.open('a', newline='', encoding='utf-8-sig') as stream:
+                    writer = csv.writer(stream)
+                    if needs_header:
+                        writer.writerow(CSV_HEADERS)
+                    writer.writerow([
+                        datetime.now().strftime('%Y-%m-%d %H:%M:%S'), q_type, question, ' | '.join(options),
+                        raw_answer, reasoning or '', processed_answer, f"{ai_time:.2f}", f"{total_time:.2f}",
+                        model_name, '是' if reasoning_used else '否', prompt_tokens, completion_tokens,
+                        total_tokens, cost, provider.upper() if provider else '', detail_id,
+                    ])
+            except OSError:
+                if detail_id:
+                    try:
+                        with closing(sqlite3.connect(database)) as connection, connection:
+                            connection.execute('DELETE FROM details WHERE id = ?', (detail_id,))
+                    except sqlite3.Error:
+                        logger.exception('清理未写入 CSV 的图文记录失败')
+                raise
     except Exception as e:
         # CSV记录失败不影响答题流程，只记录日志
         logger.warning(f"保存CSV记录失败: {str(e)}", exc_info=True)
@@ -2855,6 +2873,7 @@ def answer_question():
             completion_tokens=usage['completion_tokens'],
             total_tokens=usage['total_tokens'],
             provider=actual_provider,
+            detail=build_answer_detail(prompt_question, prompt_options, image_items) if image_items else None,
         )
         
         # 构建响应（OCS脚本格式：返回[题目, 答案, extra_data]）
@@ -3209,24 +3228,25 @@ def filtered_answer_rows():
         earliest = datetime.strptime(start, '%Y-%m-%d').date()
         latest = datetime.strptime(end, '%Y-%m-%d').date() if end else earliest
 
-    try:
-        stream = file_path.open(encoding='utf-8-sig')
-    except FileNotFoundError:
-        return
-    with stream:
-        for row in csv.DictReader(stream):
-            if search and not any(search in str(value or '').casefold() for value in row.values()):
-                continue
-            if question_type and row.get('题型') != question_type:
-                continue
-            if reasoning and (row.get('思考模式') or '否') != reasoning:
-                continue
-            if earliest and latest:
-                record_date = (row.get('时间戳') or '')[:10]
-                if not earliest.isoformat() <= record_date <= latest.isoformat():
+    with answer_log_lock:
+        try:
+            stream = file_path.open(newline='', encoding='utf-8-sig')
+        except FileNotFoundError:
+            return
+        with stream:
+            for row in csv.DictReader(stream):
+                if search and not any(search in str(value or '').casefold() for value in row.values()):
                     continue
-            row.pop(None, None)
-            yield row
+                if question_type and row.get('题型') != question_type:
+                    continue
+                if reasoning and (row.get('思考模式') or '否') != reasoning:
+                    continue
+                if earliest and latest:
+                    record_date = (row.get('时间戳') or '')[:10]
+                    if not earliest.isoformat() <= record_date <= latest.isoformat():
+                        continue
+                row.pop(None, None)
+                yield row
 
 
 @app.route('/api/csv/stats', methods=['GET'])
@@ -3328,6 +3348,8 @@ def get_csv():
 
         # 如果是导出全部数据
         if export_all:
+            for row in all_data:
+                row.pop('图文记录ID', None)
             return jsonify({
                 "data": all_data,
                 "total": total
@@ -3363,6 +3385,26 @@ def get_csv():
         return jsonify({"error": f"读取CSV文件失败: {str(e)}"}), 500
 
 
+@app.get('/api/csv/detail/<detail_id>')
+@require_auth
+def get_csv_detail(detail_id):
+    if not re.fullmatch(r'[0-9a-f]{32}', detail_id):
+        return jsonify(error='图文记录不存在'), 404
+
+    database = answer_detail_database(os.getenv('CSV_LOG_FILE', 'ocs_answers_log.csv'))
+    try:
+        with answer_log_lock:
+            if database.is_file():
+                with closing(sqlite3.connect(database)) as connection:
+                    row = connection.execute('SELECT content FROM details WHERE id = ?', (detail_id,)).fetchone()
+                    if row:
+                        return jsonify(json.loads(row[0]))
+    except (sqlite3.Error, ValueError):
+        logger.exception('读取答题记录图片失败')
+        return jsonify(error='无法读取图文记录'), 500
+    return jsonify(error='图文记录不存在'), 404
+
+
 @app.route('/api/csv/clear', methods=['POST'])
 @require_auth
 def clear_csv():
@@ -3370,17 +3412,11 @@ def clear_csv():
     csv_file = os.getenv('CSV_LOG_FILE', 'ocs_answers_log.csv')
     
     try:
-        # CSV表头
-        headers = [
-            '时间戳', '题型', '题目', '选项', '原始回答', '思考过程', 
-            '处理后答案', 'AI耗时(秒)', '总耗时(秒)', '模型', '思考模式',
-            '输入Token', '输出Token', '总Token', '费用(元)', '提供商'
-        ]
-        
-        # 写入空文件（只保留表头）
-        with open(csv_file, 'w', newline='', encoding='utf-8-sig') as f:
-            writer = csv.writer(f)
-            writer.writerow(headers)
+        buffer = io.StringIO(newline='')
+        csv.writer(buffer, lineterminator='\n').writerow(CSV_HEADERS)
+        with answer_log_lock:
+            write_file_atomically(csv_file, '\ufeff' + buffer.getvalue(), newline='')
+            answer_detail_database(csv_file).unlink(missing_ok=True)
         
         logger.info(f"CSV文件已清空: {csv_file}")
         return jsonify({

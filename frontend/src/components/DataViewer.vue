@@ -205,7 +205,7 @@
     <el-empty v-if="!loading && totalRecords === 0" description="没有符合条件的答题记录" :image-size="100" />
 
     <!-- 详情对话框 -->
-    <el-dialog v-model="detailDialogVisible" width="700px" top="5vh" destroy-on-close>
+    <el-dialog v-model="detailDialogVisible" width="700px" top="5vh" destroy-on-close @closed="releaseAnswerDetail">
       <template #header>
         <div class="dialog-title">
           <el-icon><Tickets /></el-icon>
@@ -227,11 +227,20 @@
         </div>
         <div class="detail-item">
           <div class="detail-label">题目</div>
-          <div class="detail-value">{{ currentDetail.题目 || '无' }}</div>
+          <div v-if="detailLoading" class="hint" role="status">正在加载图文…</div>
+          <div v-if="detailError" class="hint" role="status">{{ detailError }}</div>
+          <AnswerDetailContent :parts="answerDetail.question" fallback="无" />
         </div>
         <div class="detail-item">
           <div class="detail-label">选项</div>
-          <div class="detail-value">{{ currentDetail.选项 || '无选项' }}</div>
+          <div v-if="answerDetail.options.length" class="answer-options">
+            <AnswerDetailContent v-for="(parts, index) in answerDetail.options" :key="index" :parts="parts" />
+          </div>
+          <div v-else class="detail-value">无选项</div>
+        </div>
+        <div v-if="answerDetail.attachments.length" class="detail-item">
+          <div class="detail-label">附图</div>
+          <AnswerDetailContent :parts="answerDetail.attachments" />
         </div>
         <div class="detail-item">
           <div class="detail-label">原始回答</div>
@@ -293,6 +302,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Delete, Download, Refresh, Search, Tickets } from '@element-plus/icons-vue'
 import axiosInstance from '../utils/axios'
 import { Chart, registerables } from 'chart.js'
+import AnswerDetailContent from './AnswerDetailContent.vue'
+import { legacyAnswerDetail, resolveAnswerDetail } from '../utils/answer-detail'
 
 Chart.register(...registerables)
 
@@ -334,6 +345,10 @@ const customDate = ref(null)
 // 详情对话框
 const detailDialogVisible = ref(false)
 const currentDetail = ref(null)
+const answerDetail = ref(null)
+const detailLoading = ref(false)
+const detailError = ref('')
+let detailRequest
 const tokenColumns = ['输入Token', '输出Token', '总Token']
 const formatToken = value => value == null || value === '' ? '未提供' : value
 
@@ -671,9 +686,37 @@ const getTypeTagColor = (type) => {
 }
 
 // 显示详情对话框
-const showDetailDialog = (row) => {
+const showDetailDialog = async (row) => {
+  detailRequest?.abort()
   currentDetail.value = row
+  answerDetail.value = legacyAnswerDetail(row)
+  detailError.value = ''
+  const id = row.图文记录ID
+  detailLoading.value = !!id
   detailDialogVisible.value = true
+  if (!id) return
+
+  const request = detailRequest = new AbortController()
+  try {
+    const { data } = await axios.get('/api/csv/detail/' + encodeURIComponent(id), { signal: request.signal })
+    if (!request.signal.aborted) answerDetail.value = resolveAnswerDetail(data)
+  } catch {
+    if (!request.signal.aborted) detailError.value = '图文记录读取失败，已显示原始记录。'
+  } finally {
+    if (detailRequest === request) detailLoading.value = false
+  }
+}
+
+watch(detailDialogVisible, open => {
+  if (!open) detailRequest?.abort()
+})
+
+function releaseAnswerDetail() {
+  if (detailDialogVisible.value) return
+  currentDetail.value = null
+  answerDetail.value = null
+  detailRequest = undefined
+  detailLoading.value = false
 }
 
 // 导出数据 - 导出JSON格式数据并转换为CSV
@@ -770,6 +813,7 @@ onMounted(loadData)
 watch(workspaceTheme, updateCharts, { flush: 'post' })
 
 onUnmounted(() => {
+  detailRequest?.abort()
   if (typeChart) typeChart.destroy()
   if (timeChart) timeChart.destroy()
   if (reasoningChart) reasoningChart.destroy()
@@ -856,6 +900,8 @@ onUnmounted(() => {
   white-space: pre-wrap;
   word-wrap: break-word;
 }
+
+.answer-options { display: grid; gap: 8px; }
 
 .dialog-title {
   display: inline-flex;
