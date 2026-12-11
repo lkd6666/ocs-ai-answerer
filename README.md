@@ -20,6 +20,17 @@
 | 网页工作台 | 使用 Vue 3 和 Element Plus。支持查看就绪状态、测试模型、复制 OCS 配置和查询答题记录。 |
 | 鉴权与用量 | 管理密码用于登录工作台。不同设备可使用各自的答题令牌，分别查看调用、成功与失败次数及模型 Token 用量。 |
 
+## 项目截图
+
+![服务概览，显示模型、题型和 OCS 接入进度](docs/screenshots/overview.png)
+
+<details>
+<summary>查看暗色模型管理</summary>
+
+![暗色模型管理，显示供应商、模型能力和可用状态](docs/screenshots/models-dark.png)
+
+</details>
+
 ## 启动
 
 **Windows 便携版**　从发行页下载 Windows x64 压缩包。解压后运行 `OCS-AI-Answerer.exe`，打开 [http://localhost:5000](http://localhost:5000)。
