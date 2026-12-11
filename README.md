@@ -112,6 +112,7 @@ CSV 记录包含题目、原始回答、处理后的答案、使用的模型、�
 | 模型测试成功，搜题却无可用模型 | 在「题型路由」检查对应题型是否已保存模型。图片题还需要启用模型的图片输入能力。 |
 | 保存了供应商，拉不到模型目录 | 确认协议、基础地址和密钥。如果网关没有提供模型目录，可以直接输入模型 ID。 |
 | 从另一台设备访问不了服务 | OCS 配置中的服务地址应指向运行题库服务的设备，使用该设备的局域网地址或部署域名。 |
+| Windows EXE 提示找不到 `flask_cors` | 从发行页下载最新便携版，解压后用新版 EXE 替换旧文件。 |
 
 ## 开发与打包
 
@@ -123,6 +124,13 @@ npm --prefix frontend ci
 npm --prefix frontend run dev
 ```
 
-`npm --prefix frontend run build` 构建网页工作台，`python -m unittest test_ocs_integration` 运行集成测试。Windows 便携版可通过 `python -m pip install PyInstaller` 安装打包工具，再运行 `python build_exe.py`。可执行文件输出到 `dist/`。
+`npm --prefix frontend run build` 构建网页工作台，`python -m unittest test_ocs_integration` 运行集成测试。
+
+在 Windows 上，用同一个 Python 环境安装依赖并运行打包脚本。脚本会启动新生成的 EXE，检查健康接口、工作台首页和静态资源。通过后，将 EXE 输出到 `dist/`。
+
+```powershell
+python -m pip install -r requirements.txt PyInstaller
+python build_exe.py
+```
 
 后端使用 Flask、HTTPX 和 OpenAI SDK，答题记录存储在本地 CSV。项目由 AI 辅助设计、开发和维护。提交问题时，可附上相关版本、协议和报错内容。 [许可证](LICENSE)
