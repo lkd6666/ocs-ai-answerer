@@ -787,6 +787,57 @@ class CustomModelManager:
         else:
             self.question_type_models = previous_mappings
             return False, "保存配置失败"
+
+    def set_question_type_mappings(self, mappings: Dict[str, Any]) -> Tuple[bool, str]:
+        """一次校验并保存多个题型的模型路由。"""
+        if not isinstance(mappings, dict) or not mappings:
+            return False, "mappings 必须是非空对象"
+
+        with self.lock:
+            previous_mappings = copy.deepcopy(self.question_type_models)
+            updated_mappings = copy.deepcopy(self.question_type_models)
+
+            for question_type, config in mappings.items():
+                if question_type not in updated_mappings:
+                    return False, f"无效的题型: {question_type}"
+                if not isinstance(config, dict):
+                    return False, f"{question_type} 配置必须是对象"
+
+                model_ids = config.get('model_ids', config.get('models', []))
+                if not isinstance(model_ids, list) or not all(isinstance(model_id, str) for model_id in model_ids):
+                    return False, f"{question_type} 的 model_ids 必须是字符串数组"
+
+                enable_reasoning = config.get('enable_reasoning')
+                if enable_reasoning is not None and type(enable_reasoning) is not bool:
+                    return False, f"{question_type} 的 enable_reasoning 必须是布尔值"
+
+                filtered_model_ids = []
+                seen = set()
+                for model_id in model_ids:
+                    if model_id not in self.models:
+                        return False, f"模型不存在: {model_id}"
+                    if model_id in seen:
+                        continue
+                    if question_type == 'image' and not self.models[model_id].get('is_multimodal', False):
+                        continue
+                    filtered_model_ids.append(model_id)
+                    seen.add(model_id)
+
+                updated_mappings[question_type] = {
+                    'models': filtered_model_ids,
+                    'enable_reasoning': (
+                        enable_reasoning if enable_reasoning is not None
+                        else updated_mappings[question_type].get('enable_reasoning', False)
+                    ),
+                }
+
+            self.question_type_models = updated_mappings
+            if self._save_config():
+                logger.info("✅ 已批量更新 %s 个题型路由", len(mappings))
+                return True, "全部题型路由已保存"
+
+            self.question_type_models = previous_mappings
+            return False, "保存配置失败"
     
     def get_question_type_models(self, question_type: str) -> List[str]:
         """获取题型使用的模型列表"""
@@ -4026,6 +4077,26 @@ def set_question_type_models(question_type):
     except Exception as e:
         logger.error(f"设置题型模型列表失败: {str(e)}")
         return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/api/models/question-types', methods=['PUT'])
+@require_auth
+def set_question_type_mappings():
+    """一次性保存多个题型的模型路由。"""
+    try:
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not isinstance(data.get('mappings'), dict):
+            return jsonify(success=False, error='mappings 必须是对象'), 400
+
+        with custom_model_manager.lock:
+            success, message = custom_model_manager.set_question_type_mappings(data['mappings'])
+
+        if success:
+            return jsonify(success=True, message=message)
+        return jsonify(success=False, error=message), 400
+    except Exception as e:
+        logger.error(f"批量设置题型模型列表失败: {str(e)}")
+        return jsonify(success=False, error=str(e)), 500
 
 
 @app.route('/api/models/test/<model_id>', methods=['POST'])

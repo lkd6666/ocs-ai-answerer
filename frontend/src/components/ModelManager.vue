@@ -52,36 +52,38 @@
     </section>
 
     <section v-else class="panel routing-panel" v-loading="loading">
-      <div class="panel-head"><div><h2>题型路由</h2><p>按顺序调用模型，前一个调用失败时尝试下一个。图片题先查图片路由，再查原题型下的视觉模型。</p></div></div>
-      <div class="routing-tabs">
-        <button v-for="type in types" :key="type.id" :class="{ active: selectedType === type.id }" @click="selectedType = type.id">
-          {{ type.label }}
-        </button>
+      <div class="panel-head routing-head">
+        <div>
+          <h2>题型路由</h2>
+          <p>所有题型在同一页配置。选择顺序就是调用优先级，前一个模型失败后会自动尝试下一个。</p>
+        </div>
+        <div class="routing-actions">
+          <el-button plain :disabled="!modelList.length" @click="autoConfigureRoutes">按能力填充空白项</el-button>
+          <el-button type="primary" :loading="savingRoute" @click="saveAllRoutes">保存全部路由</el-button>
+        </div>
       </div>
+      <p class="routing-note">文本题可选择任意可用模型，图片题只显示支持图片输入的模型。需要备用模型时，在同一个选择框里继续选择即可。</p>
 
-      <div class="routing-content">
-        <div class="routing-controls">
-          <el-select v-model="addId" aria-label="选择加入路由的模型" placeholder="选择要加入的模型" :disabled="!eligible.length">
-            <el-option v-for="model in eligible" :key="model.id" :value="model.id" :label="model.name + ' · ' + model.provider_name" />
-          </el-select>
-          <el-button :icon="Plus" :disabled="!addId" @click="appendRoute">加入顺序</el-button>
-        </div>
-        <ol v-if="activeRoute.models.length" class="routing-list">
-          <li v-for="(id, index) in activeRoute.models" :key="id">
-            <span class="route-position">{{ index + 1 }}</span>
-            <div><strong>{{ models[id]?.name || id }}</strong><small>{{ models[id]?.provider_name }}</small><small v-if="!isReady(models[id])" :class="modelStatus(models[id]).tone">{{ modelStatus(models[id]).label }}</small></div>
-            <div class="route-actions">
-              <button class="icon-button" :disabled="index === 0" aria-label="上移模型" @click="move(index, -1)"><el-icon><ArrowUp /></el-icon></button>
-              <button class="icon-button" :disabled="index === activeRoute.models.length - 1" aria-label="下移模型" @click="move(index, 1)"><el-icon><ArrowDown /></el-icon></button>
-              <button class="icon-button" aria-label="从路由移除" @click="activeRoute.models.splice(index, 1)"><el-icon><Close /></el-icon></button>
+      <div class="routing-grid">
+        <article v-for="type in types" :key="type.id" class="routing-card">
+          <div class="routing-card-head">
+            <div>
+              <h3>{{ type.label }}</h3>
+              <span>{{ routing[type.id].models.length ? `${routing[type.id].models.length} 个模型` : '未配置' }}</span>
             </div>
-          </li>
-        </ol>
-        <p v-else class="route-empty">此题型还没有指定模型。</p>
-        <div class="route-footer">
-          <el-checkbox v-model="activeRoute.enable_reasoning">为此题型启用思考</el-checkbox>
-          <el-button type="primary" :loading="savingRoute" @click="saveRoute">保存{{ types.find(type => type.id === selectedType).label }}路由</el-button>
-        </div>
+            <el-checkbox v-model="routing[type.id].enable_reasoning">启用思考</el-checkbox>
+          </div>
+          <el-select v-model="routing[type.id].models" class="route-select" multiple filterable collapse-tags-tooltip
+            :placeholder="type.id === 'image' ? '选择支持图片的模型' : '选择主用和备用模型'"
+            :aria-label="'配置' + type.label + '模型'">
+            <el-option v-for="model in routeOptions(type.id)" :key="model.id" :value="model.id"
+              :label="model.name + ' · ' + (model.provider_name || '未关联供应商')"
+              :disabled="!isReady(model)">
+              <span class="route-option"><strong>{{ model.name }}</strong><small>{{ model.provider_name || '未关联供应商' }}</small><em v-if="!isReady(model)">{{ model.status.label }}</em></span>
+            </el-option>
+          </el-select>
+          <p v-if="!routeOptions(type.id).length" class="route-empty">暂无符合条件的可用模型，请先添加或完善模型。</p>
+        </article>
       </div>
     </section>
 
@@ -155,9 +157,9 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Cpu, Picture, Plus, Search } from '@element-plus/icons-vue'
+import { Cpu, Delete, Picture, Plus, Search } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import api, { errorMessage } from '../utils/axios'
 import { protocols } from '../utils/providers'
@@ -173,7 +175,6 @@ const types = [
   { id: 'single', label: '单选题' }, { id: 'multiple', label: '多选题' },
   { id: 'judgement', label: '判断题' }, { id: 'completion', label: '填空题' }, { id: 'image', label: '图片题' },
 ]
-const selectedType = ref('single')
 const models = ref({})
 const providers = ref({})
 const providerList = computed(() => Object.entries(providers.value).map(([id, provider]) => ({ id, ...provider })))
@@ -188,12 +189,10 @@ const addModelsPage = computed(() => {
   return { path: '/providers', query: { provider: id, action: id ? 'models' : undefined, setup: route.query.setup } }
 })
 const routing = reactive(Object.fromEntries(types.map(type => [type.id, { models: [], enable_reasoning: false }])))
-const activeRoute = computed(() => routing[selectedType.value])
 const search = ref('')
 const filter = ref('all')
 const loading = ref(true)
 const savingRoute = ref(false)
-const addId = ref('')
 const error = ref('')
 const modelList = computed(() => Object.entries(models.value)
   .map(([id, model]) => ({ id, ...model, status: modelStatus(model) }))
@@ -208,8 +207,6 @@ function modelStatus(model) {
   if (!model.available) return { label: '缺少密钥', tone: 'status-warning' }
   return { label: '可用', tone: 'status-success' }
 }
-const eligible = computed(() => modelList.value.filter(model =>
-  isReady(model) && (selectedType.value !== 'image' || model.is_multimodal) && !activeRoute.value.models.includes(model.id)))
 const filteredModels = computed(() => {
   const input = search.value.trim().toLowerCase()
   return modelList.value.filter(model => {
@@ -219,7 +216,6 @@ const filteredModels = computed(() => {
     return matches && matchesProvider && matchesStatus
   })
 })
-watch(selectedType, () => { addId.value = ''; error.value = '' })
 
 async function load() {
   loading.value = true
@@ -239,28 +235,39 @@ async function load() {
   }
 }
 
-function appendRoute() {
-  if (eligible.value.some(model => model.id === addId.value)) activeRoute.value.models.push(addId.value)
-  addId.value = ''
+function routeOptions(typeId) {
+  const selected = new Set(routing[typeId]?.models || [])
+  return modelList.value.filter(model =>
+    (typeId !== 'image' || model.is_multimodal) && (isReady(model) || selected.has(model.id)))
 }
 
-function move(index, direction) {
-  const sequence = activeRoute.value.models
-  const target = index + direction
-  if (target < 0 || target >= sequence.length) return
-  const [model] = sequence.splice(index, 1)
-  sequence.splice(target, 0, model)
+function autoConfigureRoutes() {
+  const textModel = modelList.value.find(model => isReady(model))
+  const imageModel = modelList.value.find(model => isReady(model) && model.is_multimodal)
+  let filled = 0
+  for (const type of types) {
+    if (routing[type.id].models.length) continue
+    const candidate = type.id === 'image' ? imageModel : textModel
+    if (candidate) {
+      routing[type.id].models = [candidate.id]
+      filled += 1
+    }
+  }
+  if (filled) ElMessage.success(`已为 ${filled} 个题型填入模型，请检查后保存`)
+  else ElMessage.warning('未找到可用模型，或所有题型都已配置')
 }
 
-async function saveRoute() {
+async function saveAllRoutes() {
   error.value = ''
   savingRoute.value = true
-  const type = selectedType.value
   try {
-    const { data } = await api.put('/api/models/question-types/' + type, {
-      model_ids: activeRoute.value.models, enable_reasoning: activeRoute.value.enable_reasoning,
+    await api.put('/api/models/question-types', {
+      mappings: Object.fromEntries(types.map(type => [type.id, {
+        model_ids: [...routing[type.id].models],
+        enable_reasoning: routing[type.id].enable_reasoning,
+      }])),
     })
-    ElMessage.success(data.message || '题型路由已保存')
+    ElMessage.success('全部题型路由已保存')
   } catch (failure) {
     error.value = errorMessage(failure)
   } finally {
@@ -406,10 +413,10 @@ onMounted(load)
 </script>
 
 <style scoped>
-.model-tabs, .routing-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+.model-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
 .model-tabs { margin-bottom: 13px; }
-.model-tabs a, .routing-tabs button { display: inline-flex; align-items: center; gap: 7px; background: transparent; border: 1px solid transparent; padding: 8px 11px; border-radius: var(--radius-control); color: var(--muted); cursor: pointer; }
-.model-tabs a.active, .routing-tabs button.active { background: var(--wash); color: var(--accent); font-weight: 700; }
+.model-tabs a { display: inline-flex; align-items: center; gap: 7px; background: transparent; border: 1px solid transparent; padding: 8px 11px; border-radius: var(--radius-control); color: var(--muted); cursor: pointer; }
+.model-tabs a.active { background: var(--wash); color: var(--accent); font-weight: 700; }
 .model-tabs a span { font: 11px var(--mono); }
 .model-panel { padding: 0; overflow: hidden; }
 .model-toolbar { display: grid; grid-template-columns: minmax(0, 300px) minmax(120px, 175px) 125px; gap: 12px; padding: 16px; }
@@ -420,28 +427,33 @@ onMounted(load)
 .model-title h2 { font-size: 15px; }
 .model-identity code { font-size: 12px; color: var(--muted); }
 .model-provider { display: block; color: var(--muted); font-size: 12px; }
-.model-capabilities, .model-actions, .route-actions { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+.model-capabilities, .model-actions { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
 .model-actions { gap: 12px; }
 .model-label { display: inline-block; white-space: nowrap; padding: 2px 6px; border-radius: 5px; background: var(--canvas); color: var(--muted); font-size: 11px; }
 .model-status { display: inline-flex; align-items: center; gap: 6px; color: var(--status-color, var(--muted)); font-size: 12px; white-space: nowrap; }
 .model-status i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.model-actions .text-button:disabled, .route-actions .icon-button:disabled { opacity: .42; cursor: default; text-decoration: none; }
+.model-actions .text-button:disabled { opacity: .42; cursor: default; text-decoration: none; }
 .remove { height: 29px; width: 29px; }
 .model-error { margin-bottom: 12px; }
 .model-switches { border: 1px solid var(--line); border-radius: var(--radius-panel); }
 .model-switches legend { color: var(--muted); }
 .reasoning-fields { margin-top: 13px; }
-.routing-tabs { border-bottom: 1px solid var(--line); padding-bottom: 11px; }
-.routing-content { padding-top: 17px; }
-.routing-controls { display: grid; grid-template-columns: minmax(0, 300px) auto; justify-content: start; gap: 8px; }
-.routing-list { list-style: none; padding: 0; margin: 13px 0; }
-.routing-list li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; padding: 9px; gap: 10px; border: 1px solid var(--line); border-radius: var(--radius-control); }
-.routing-list li + li { margin-top: 6px; }
-.routing-list small { margin-inline-start: 7px; color: var(--status-color, var(--muted)); }
-.route-position { display: grid; place-items: center; width: 26px; height: 26px; background: var(--wash); border-radius: 6px; color: var(--accent); font: 12px var(--mono); }
-.route-actions .icon-button { width: 29px; height: 29px; }
-.route-empty { color: var(--muted); }
-.route-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.routing-head { align-items: start; }
+.routing-head > div:first-child { min-width: min(100%, 360px); }
+.routing-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.routing-actions .el-button + .el-button { margin-left: 0; }
+.routing-note { margin: -5px 0 16px; color: var(--muted); font-size: 13px; }
+.routing-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.routing-card { min-width: 0; padding: 14px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--canvas); }
+.routing-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.routing-card-head h3 { margin: 0; font-size: 15px; }
+.routing-card-head span { color: var(--muted); font-size: 12px; }
+.route-select { width: 100%; }
+.route-option { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.route-option strong { overflow: hidden; text-overflow: ellipsis; }
+.route-option small { margin-left: auto; color: var(--muted); }
+.route-option em { color: var(--status-warning-ink); font-size: 11px; font-style: normal; }
+.route-empty { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
 .test-result { margin-top: 15px; }
 .result-box { background: var(--wash); color: var(--ink); padding: 12px; border-radius: var(--radius-control); }
 .result-box p { margin: 8px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -452,6 +464,9 @@ onMounted(load)
   .model-actions { grid-column: 2 / -1; grid-row: 3; }
   .model-toolbar { grid-template-columns: minmax(0, 1fr) 104px; padding: 11px; gap: 7px; }
   .model-toolbar .el-input { grid-column: 1 / -1; }
-  .routing-controls { grid-template-columns: minmax(0, 1fr) auto; }
+  .routing-grid { grid-template-columns: minmax(0, 1fr); }
+  .routing-head { align-items: stretch; }
+  .routing-actions { width: 100%; }
+  .routing-actions .el-button { flex: 1; }
 }
 </style>

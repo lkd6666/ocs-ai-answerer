@@ -247,6 +247,30 @@ class OcsIntegrationTests(unittest.TestCase):
                          ['system_deepseek_chat', 'different-protocol'])
         self.assertEqual(reloaded.get_available_model_ids_for_question('single', has_images=True), ['vision'])
 
+    def test_question_type_routes_can_be_saved_atomically(self):
+        self.configure_auth()
+        flash = self.configure_flash()
+        endpoint = '/api/models/question-types'
+        self.assertEqual(self.client.put(endpoint, headers=self.answer, json={'mappings': {}}).status_code, 403)
+
+        invalid = self.client.put(endpoint, headers=self.admin, json={'mappings': {
+            'single': {'model_ids': [flash], 'enable_reasoning': False},
+            'multiple': {'model_ids': ['missing-model'], 'enable_reasoning': True},
+        }})
+        self.assertEqual(invalid.status_code, 400)
+        self.assertEqual(self.client.get('/api/models/question-types/single', headers=self.admin).json['model_ids'], [])
+
+        mappings = {
+            question_type: {'model_ids': [flash], 'enable_reasoning': question_type == 'multiple'}
+            for question_type in ('single', 'multiple', 'judgement', 'completion', 'image')
+        }
+        saved = self.client.put(endpoint, headers=self.admin, json={'mappings': mappings})
+        self.assertEqual(saved.status_code, 200, saved.json)
+        for question_type in mappings:
+            config = self.client.get(f'/api/models/question-types/{question_type}', headers=self.admin).json
+            self.assertEqual(config['model_ids'], [flash])
+            self.assertEqual(config['enable_reasoning'], question_type == 'multiple')
+
     def test_provider_catalog_and_batch_models_share_updated_credentials(self):
         self.configure_auth()
         self.assertEqual(self.client.get('/api/providers', headers=self.answer).status_code, 403)
