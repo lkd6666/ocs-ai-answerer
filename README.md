@@ -2,6 +2,7 @@
 
 [![GitHub Stars](https://img.shields.io/github/stars/lkd6666/ocs-ai-answerer?label=Star&color=2563eb)](https://github.com/lkd6666/ocs-ai-answerer/stargazers)
 [![GitHub Forks](https://img.shields.io/github/forks/lkd6666/ocs-ai-answerer?label=Fork)](https://github.com/lkd6666/ocs-ai-answerer/forks)
+[![CI](https://github.com/lkd6666/ocs-ai-answerer/actions/workflows/ci.yml/badge.svg)](https://github.com/lkd6666/ocs-ai-answerer/actions/workflows/ci.yml)
 [![MIT 许可证](https://img.shields.io/github/license/lkd6666/ocs-ai-answerer?label=License)](LICENSE)
 
 为 OCS 网课助手提供题库接口。通过网页管理模型供应商和答题令牌，为题型设置主用和备用模型，再将生成的题库配置导入 OCS。支持文字和图片题。
@@ -137,11 +138,25 @@ npm --prefix frontend run dev
 
 `npm --prefix frontend run build` 构建网页工作台，`python -m unittest test_ocs_integration` 运行集成测试。
 
-在 Windows 上，用同一个 Python 环境安装依赖并运行打包脚本。脚本会启动新生成的 EXE，检查健康接口、工作台首页和静态资源。通过后，将 EXE 输出到 `dist/`。
+在 Windows 上，用同一个 Python 环境安装依赖并运行打包脚本。脚本会启动新生成的 EXE，检查健康接口、工作台首页和静态资源。通过后，将 EXE 输出到 `dist/`（添加 `--zip` 可同时生成发行版 ZIP 与 SHA-256 校验值）。
 
 ```powershell
 python -m pip install -r requirements.txt PyInstaller
-python build_exe.py
+python build_exe.py --zip
 ```
+
+### 自动打包发版（GitHub Actions）
+
+仓库内置日常测试（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）与自动发版（[`.github/workflows/release.yml`](.github/workflows/release.yml)）工作流：
+
+1. 更新 `ocs_ai_answerer_advanced.py` 中的 `SERVICE_VERSION` 与 `CHANGELOG.md` 对应版本说明并提交推送。
+2. 推送 `v*` 标签（附注信息会自动作为 Release 副标题）：
+
+```bash
+git tag -a v3.2.4 -m "版本摘要"
+git push origin v3.2.4
+```
+
+也可以在 GitHub **Actions → Release → Run workflow** 中直接输入目标标签一键创建标签并发版，或留空标签仅测试打包并从 Artifacts 下载产物。工作流会自动运行集成测试、构建前端与 Windows x64 单文件 EXE、执行启动冒烟检查、从 `CHANGELOG.md` 生成含 SHA-256 校验值的发行说明并上传至 GitHub Releases。
 
 后端使用 Flask、HTTPX 和 OpenAI SDK，答题记录存储在本地 CSV。项目由 AI 辅助设计、开发和维护。提交问题时，可附上相关版本、协议和报错内容。 [许可证](LICENSE)

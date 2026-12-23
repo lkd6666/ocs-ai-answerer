@@ -1,0 +1,201 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "发行版标签（如 v3.2.4；留空则仅执行打包测试并上传构建产物，不发布 Release）"
+        required: false
+        default: ""
+        type: string
+      release_title:
+        description: "自定义 Release 标题（可选，留空则自动从标签附注或更新日志生成）"
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "标记为预发布版本 (Pre-release)"
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: "创建为草稿 (Draft)"
+        required: false
+        default: false
+        type: boolean
+      skip_version_check:
+        description: "跳过标签与 SERVICE_VERSION 的一致性校验"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag_name || github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
+jobs:
+  build-and-release:
+    name: Windows x64 便携版打包与发布
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 解析目标版本与发布模式
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_SKIP_CHECK: ${{ inputs.skip_version_check }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $publish = "false"
+          $tag = ""
+
+          if ($env:EVENT_NAME -eq "push") {
+            $tag = $env:REF_NAME.Trim()
+            $publish = "true"
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_TAG)) {
+            $tag = $env:INPUT_TAG.Trim()
+            if (-not $tag.StartsWith("v") -and -not $tag.StartsWith("V")) {
+              $tag = "v$tag"
+            }
+            $publish = "true"
+
+            git rev-parse -q --verify "refs/tags/$tag" *> $null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "检测到已存在标签 $tag，切换至该标签对应的提交进行构建。"
+              git checkout --detach "refs/tags/$tag"
+            } else {
+              Write-Host "远端尚无标签 $tag，将基于当前分支提交构建并在发布时自动创建标签。"
+            }
+          } else {
+            Write-Host "未指定发行标签，本次仅执行 Windows 便携版打包与冒烟测试，不创建 GitHub Release。"
+          }
+
+          $isPrerelease = ($env:INPUT_PRERELEASE -eq "true") -or ($tag -match "-")
+          $skipCheck = ($env:INPUT_SKIP_CHECK -eq "true") -or ($publish -ne "true")
+          $commitSha = (git rev-parse HEAD).Trim()
+
+          "publish=$publish" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "tag_name=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "commit_sha=$commitSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "prerelease=$($isPrerelease.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "skip_version_check=$($skipCheck.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: 配置 Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: 配置 Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 安装 Python 运行依赖与 PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: 安装前端依赖
+        run: npm --prefix frontend ci --no-audit --no-fund
+
+      - name: 运行后端集成测试
+        run: python -m unittest test_ocs_integration -v
+
+      - name: 构建便携版 EXE、冒烟测试并生成发行 ZIP
+        id: package
+        shell: pwsh
+        env:
+          TARGET_TAG: ${{ steps.meta.outputs.tag_name }}
+          RELEASE_TITLE: ${{ inputs.release_title }}
+          SKIP_VERSION_CHECK: ${{ steps.meta.outputs.skip_version_check }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cmdArgs = @(
+            "build_exe.py",
+            "--zip",
+            "--release-dir", "dist/releases",
+            "--notes-out", "dist/releases/release-notes.md",
+            "--github-output", $env:GITHUB_OUTPUT
+          )
+          if (-not [string]::IsNullOrWhiteSpace($env:TARGET_TAG)) {
+            $cmdArgs += @("--tag", $env:TARGET_TAG)
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:RELEASE_TITLE)) {
+            $cmdArgs += @("--release-title", $env:RELEASE_TITLE)
+          }
+          if ($env:SKIP_VERSION_CHECK -eq "true") {
+            $cmdArgs += "--skip-version-check"
+          }
+          & python @cmdArgs
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: 写入构建摘要
+        shell: pwsh
+        env:
+          ZIP_NAME: ${{ steps.package.outputs.zip_name }}
+          SHA256: ${{ steps.package.outputs.sha256 }}
+          RELEASE_TITLE: ${{ steps.package.outputs.release_title }}
+          PUBLISH_MODE: ${{ steps.meta.outputs.publish }}
+          NOTES_PATH: ${{ steps.package.outputs.notes_path }}
+        run: |
+          $summary = @(
+            "## Windows x64 便携版构建完成",
+            "",
+            "- **标题 / 版本**: ``$($env:RELEASE_TITLE)``",
+            "- **发行压缩包**: ``$($env:ZIP_NAME)``",
+            "- **SHA-256**: ``$($env:SHA256)``",
+            "- **发布至 GitHub Release**: ``$($env:PUBLISH_MODE)``",
+            "",
+            "### 发行说明预览",
+            "",
+            (Get-Content -Path $env:NOTES_PATH -Raw -Encoding utf8)
+          ) -join "`n"
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: 上传便携版构建产物到 Actions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OCS-AI-Answerer-${{ steps.package.outputs.tag_name }}-windows-x64
+          path: ${{ steps.package.outputs.zip_path }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 发布 GitHub Release
+        if: steps.meta.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.package.outputs.tag_name }}
+          target_commitish: ${{ steps.meta.outputs.commit_sha }}
+          name: ${{ steps.package.outputs.release_title }}
+          body_path: ${{ steps.package.outputs.notes_path }}
+          files: ${{ steps.package.outputs.zip_path }}
+          draft: ${{ inputs.draft || false }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: ${{ steps.package.outputs.has_changelog != 'true' }}
+          fail_on_unmatched_files: true

@@ -741,3 +741,72 @@ class OcsIntegrationTests(unittest.TestCase):
             self.assertEqual(self.client.post('/api/csv/clear', headers=self.admin).status_code, 200)
             self.assertFalse(self.service.answer_detail_database(path).exists())
             self.assertEqual(self.client.get('/api/csv/detail/' + new['图文记录ID'], headers=self.admin).status_code, 404)
+
+
+class ReleasePackagingHelperTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.packager = importlib.import_module('build_exe')
+
+    def test_normalize_tag_and_service_version(self):
+        self.assertEqual(self.packager.normalize_tag('v3.2.4'), ('v3.2.4', '3.2.4'))
+        self.assertEqual(self.packager.normalize_tag('3.2.4'), ('v3.2.4', '3.2.4'))
+        self.assertEqual(self.packager.normalize_tag('refs/tags/v3.3.0-rc1'), ('v3.3.0-rc1', '3.3.0-rc1'))
+        self.assertTrue(self.packager.read_service_version())
+
+    def test_extract_changelog_and_release_notes(self):
+        sample = (
+            "# 更新日志\n\n"
+            "## v3.2.4 · 2026-12-23 · 自动打包发版\n\n"
+            "- 新增 GitHub Actions 自动打包与发布流程。\n\n"
+            "[与 v3.2.3 比较](https://example.test/compare)\n\n"
+            "## v3.2.3 · 2026-12-14\n\n"
+            "- 旧版本条目。\n"
+        )
+        section, subtitle = self.packager.extract_changelog_section('3.2.4', changelog_text=sample)
+        self.assertIn('新增 GitHub Actions 自动打包与发布流程', section)
+        self.assertNotIn('旧版本条目', section)
+        self.assertEqual(subtitle, '自动打包发版')
+        self.assertEqual(
+            self.packager.resolve_release_title('v3.2.4', '3.2.4', changelog_subtitle=subtitle),
+            'v3.2.4 · 自动打包发版',
+        )
+        self.assertEqual(
+            self.packager.resolve_release_title('v3.2.4', '3.2.4', tag_message='支持自动发版'),
+            'v3.2.4 · 支持自动发版',
+        )
+        notes = self.packager.build_release_notes(
+            tag_name='v3.2.4',
+            version='3.2.4',
+            zip_name='OCS-AI-Answerer-v3.2.4-windows-x64.zip',
+            executable_name='OCS-AI-Answerer.exe',
+            sha256='abc123',
+            platform_label='windows-x64',
+            changelog_section=section,
+        )
+        self.assertIn('## 使用方式', notes)
+        self.assertIn('## 校验', notes)
+        self.assertIn('`abc123`', notes)
+
+    def test_package_portable_zip_contents(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_exe = tmp_path / 'OCS-AI-Answerer.exe'
+            fake_exe.write_bytes(b'MZ-fake-portable-binary')
+            zip_path, sha256 = self.packager.package_portable_zip(
+                fake_exe, tmp_path / 'releases', 'v3.2.4', 'windows-x64'
+            )
+            self.assertTrue(zip_path.is_file())
+            self.assertEqual(len(sha256), 64)
+            with zipfile.ZipFile(zip_path) as archive:
+                names = set(archive.namelist())
+            self.assertIn('OCS-AI-Answerer.exe', names)
+            self.assertIn('README.md', names)
+            self.assertIn('CHANGELOG.md', names)
+            self.assertIn('LICENSE', names)
+            self.assertIn('env.template', names)
+
+
+if __name__ == '__main__':
+    unittest.main()
