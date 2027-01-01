@@ -1050,7 +1050,8 @@ def parse_question_bank_file(
 
 
 def _compute_fingerprint(q_type: str, question_norm: str, options_norm: Sequence[str]) -> str:
-    payload = f"{q_type}\x1e{question_norm}\x1e{'\x1f'.join(options_norm)}"
+    joined_options = '\x1f'.join(options_norm)
+    payload = f"{q_type}\x1e{question_norm}\x1e{joined_options}"
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
 
