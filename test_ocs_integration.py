@@ -33,6 +33,7 @@ class OcsIntegrationTests(unittest.TestCase):
             'SECRET_KEY_FILE': str(cls.path / 'credentials.json'),
             'CSV_LOG_FILE': str(cls.path / 'answers.csv'),
             'REQUEST_TRACE_LOG_FILE': str(cls.path / 'trace.log'),
+            'OCS_QUESTION_BANK_FILE': str(cls.path / 'question_banks.sqlite3'),
             'OCS_ADMIN_TOKEN': '',
             'DEEPSEEK_API_KEY': '',
             'DEEPSEEK_BASE_URL': 'https://api.deepseek.com',
@@ -50,6 +51,11 @@ class OcsIntegrationTests(unittest.TestCase):
         models = patch.object(self.service, 'custom_model_manager', self.service.CustomModelManager(self.models_path))
         models.start()
         self.addCleanup(models.stop)
+        bank_path = self.path / 'test-banks.sqlite3'
+        bank_path.unlink(missing_ok=True)
+        banks = patch.object(self.service, 'question_bank_manager', self.service.QuestionBankManager(bank_path))
+        banks.start()
+        self.addCleanup(banks.stop)
         self.client = self.service.app.test_client()
         self.admin = {'X-API-Key': ADMIN}
         self.answer = {'Authorization': f'Bearer {ANSWER}'}
@@ -637,6 +643,48 @@ class OcsIntegrationTests(unittest.TestCase):
         self.assertEqual(self.service.extract_usage_from_response({'usage': {'total_tokens': 36}}),
                          {'prompt_tokens': None, 'completion_tokens': None, 'total_tokens': 36})
 
+    def test_responses_falls_back_to_stream_on_400(self):
+        self.configure_auth()
+        response = self.client.post('/api/models', headers=self.admin, json={
+            'model_id': 'responses-stream-test', 'name': 'Responses 流式回退', 'model_name': 'test-stream',
+            'provider': 'openai', 'api_protocol': 'responses', 'api_key': 'placeholder-key',
+            'base_url': 'https://gateway.test/v1',
+            'supports_reasoning': True, 'reasoning_param_name': 'reasoning_effort', 'reasoning_param_value': 'max',
+        })
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(self.client.put('/api/models/question-types/single', headers=self.admin, json={
+            'model_ids': ['responses-stream-test'], 'enable_reasoning': True,
+        }).status_code, 200)
+
+        calls = []
+        efforts = []
+
+        def upstream(request):
+            body = json.loads(request.content.decode('utf-8'))
+            calls.append(body.get('stream', False))
+            efforts.append((body.get('reasoning') or {}).get('effort'))
+            if not body.get('stream'):
+                return httpx.Response(400, json={'error': {'message': '请求被拒绝', 'type': 'invalid_request_error'}})
+            sse = (
+                'event: response.created\n'
+                'data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_s","object":"response","created_at":1,"model":"test-stream","status":"in_progress","output":[]}}\n\n'
+                'event: response.output_text.delta\n'
+                'data: {"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"乙"}\n\n'
+                'event: response.completed\n'
+                'data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_s","object":"response","created_at":1,"model":"test-stream","status":"completed","usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15},"output":[{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"乙","annotations":[]}]}]}}\n\n'
+            ).encode('utf-8')
+            return httpx.Response(200, headers={'content-type': 'text/event-stream'}, content=sse)
+
+        with patch.object(self.service, 'create_http_client', side_effect=lambda **_: httpx.Client(transport=httpx.MockTransport(upstream))):
+            result = self.client.post('/api/answer', headers=self.answer, json={
+                'question': '验证流式回退机制', 'type': 'single', 'options': ['甲', '乙'],
+            })
+        self.assertEqual(result.status_code, 200, result.json)
+        self.assertEqual(calls, [False, True])
+        self.assertEqual(efforts, ['max', 'max'])
+        self.assertEqual(result.json['answer'], '乙')
+        self.assertEqual(result.json['usage'], {'prompt_tokens': 12, 'completion_tokens': 3, 'total_tokens': 15})
+
     def test_provider_catalog_handles_auth_and_native_pagination(self):
         self.configure_auth()
         self.assertEqual(self.client.post('/api/models/catalog', json={}).status_code, 401)
@@ -806,6 +854,429 @@ class ReleasePackagingHelperTests(unittest.TestCase):
             self.assertIn('CHANGELOG.md', names)
             self.assertIn('LICENSE', names)
             self.assertIn('env.template', names)
+
+
+def _build_minimal_xlsx(sheets):
+    """构造多工作表测试 .xlsx（包含 sharedStrings、富文本、inlineStr、整数浮点、布尔值）。"""
+    import io
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    shared = []
+    shared_index = {}
+
+    def intern(text):
+        if text not in shared_index:
+            shared_index[text] = len(shared)
+            shared.append(text)
+        return shared_index[text]
+
+    def col_letter(idx):
+        result = ''
+        idx += 1
+        while idx:
+            idx, rem = divmod(idx - 1, 26)
+            result = chr(65 + rem) + result
+        return result
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        wb_sheets = []
+        rels = []
+        for s_idx, (sheet_name, rows) in enumerate(sheets, 1):
+            wb_sheets.append(f'<sheet name="{escape(sheet_name)}" sheetId="{s_idx}" r:id="rId{s_idx}"/>')
+            rels.append(
+                f'<Relationship Id="rId{s_idx}" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+                f'Target="worksheets/sheet{s_idx}.xml"/>'
+            )
+            row_xml = []
+            for r_idx, row in enumerate(rows, 1):
+                cells_xml = []
+                for c_idx, val in enumerate(row):
+                    ref = f'{col_letter(c_idx)}{r_idx}'
+                    if val is None or val == '':
+                        continue
+                    if isinstance(val, bool):
+                        cells_xml.append(f'<c r="{ref}" t="b"><v>{1 if val else 0}</v></c>')
+                    elif isinstance(val, (int, float)):
+                        cells_xml.append(f'<c r="{ref}"><v>{val}</v></c>')
+                    elif isinstance(val, tuple) and val[0] == 'inline':
+                        cells_xml.append(f'<c r="{ref}" t="inlineStr"><is><t>{escape(val[1])}</t></is></c>')
+                    else:
+                        idx = intern(str(val))
+                        cells_xml.append(f'<c r="{ref}" t="s"><v>{idx}</v></c>')
+                if cells_xml:
+                    row_xml.append(f'<row r="{r_idx}">{"".join(cells_xml)}</row>')
+            sheet_doc = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f'<sheetData>{"".join(row_xml)}</sheetData></worksheet>'
+            )
+            zf.writestr(f'xl/worksheets/sheet{s_idx}.xml', sheet_doc)
+
+        wb_doc = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            f'<sheets>{"".join(wb_sheets)}</sheets></workbook>'
+        )
+        rels_doc = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'{"".join(rels)}</Relationships>'
+        )
+        si_items = []
+        for idx, text in enumerate(shared):
+            if idx == 0:
+                # 覆盖富文本 <r><t> 解析
+                si_items.append(f'<si><r><t>{escape(text)}</t></r></si>')
+            else:
+                si_items.append(f'<si><t>{escape(text)}</t></si>')
+        ss_doc = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            f'{"".join(si_items)}</sst>'
+        )
+        zf.writestr('xl/workbook.xml', wb_doc)
+        zf.writestr('xl/_rels/workbook.xml.rels', rels_doc)
+        zf.writestr('xl/sharedStrings.xml', ss_doc)
+    return buf.getvalue()
+
+
+class QuestionBankTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        resources = ExitStack()
+        cls.addClassCleanup(resources.close)
+        directory = resources.enter_context(tempfile.TemporaryDirectory())
+        cls.path = Path(directory)
+        resources.enter_context(patch.dict(os.environ, {
+            'OCS_ENV_FILE': str(cls.path / '.env'),
+            'OCS_MODELS_FILE': str(cls.path / 'models.json'),
+            'SECRET_KEY_FILE': str(cls.path / 'credentials.json'),
+            'CSV_LOG_FILE': str(cls.path / 'answers.csv'),
+            'REQUEST_TRACE_LOG_FILE': str(cls.path / 'trace.log'),
+            'OCS_QUESTION_BANK_FILE': str(cls.path / 'banks.sqlite3'),
+            'OCS_ADMIN_TOKEN': '',
+            'MAX_RETRIES': '0',
+        }))
+        cls.qb = importlib.import_module('question_bank')
+        cls.service = importlib.import_module('ocs_ai_answerer_advanced')
+
+    def setUp(self):
+        credential_path = self.path / 'credentials.json'
+        credential_path.unlink(missing_ok=True)
+        self.service.security_manager = self.service.SecurityManager(credential_path)
+        self.models_path = self.path / 'qb-models.json'
+        self.models_path.unlink(missing_ok=True)
+        models = patch.object(self.service, 'custom_model_manager', self.service.CustomModelManager(self.models_path))
+        models.start()
+        self.addCleanup(models.stop)
+        self.bank_path = self.path / 'qb-test.sqlite3'
+        self.bank_path.unlink(missing_ok=True)
+        self.csv_path = self.path / 'qb-answers.csv'
+        self.csv_path.unlink(missing_ok=True)
+        env_patch = patch.dict(os.environ, {'CSV_LOG_FILE': str(self.csv_path)})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        trace_patch = patch.object(self.service, 'REQUEST_TRACE_LOG_FILE', str(self.path / 'trace.log'))
+        trace_patch.start()
+        self.addCleanup(trace_patch.stop)
+        self.manager = self.qb.QuestionBankManager(self.bank_path)
+        bank_patch = patch.object(self.service, 'question_bank_manager', self.manager)
+        bank_patch.start()
+        self.addCleanup(bank_patch.stop)
+        self.client = self.service.app.test_client()
+        self.admin = {'X-API-Key': ADMIN}
+        self.answer = {'Authorization': f'Bearer {ANSWER}'}
+        self.assertEqual(self.client.post('/api/auth/setup', json={'token': ADMIN}).status_code, 201)
+        self.assertEqual(self.client.put('/api/auth/answer-token', headers=self.admin, json={'token': ANSWER}).status_code, 200)
+        flash = self.client.post('/api/models', headers=self.admin, json={
+            'model_id': 'preset_deepseek_v4_flash', 'name': 'DeepSeek Flash', 'model_name': 'deepseek-flash',
+            'base_url': 'https://api.deepseek.com', 'api_key': 'mock-key',
+            'is_multimodal': True, 'supports_reasoning': True,
+        })
+        self.assertEqual(flash.status_code, 200)
+        self.assertEqual(self.client.put('/api/models/question-types/single', headers=self.admin,
+                                         json={'model_ids': ['preset_deepseek_v4_flash']}).status_code, 200)
+        self.assertEqual(self.client.put('/api/models/question-types/multiple', headers=self.admin,
+                                         json={'model_ids': ['preset_deepseek_v4_flash']}).status_code, 200)
+        self.assertEqual(self.client.put('/api/models/question-types/image', headers=self.admin,
+                                         json={'model_ids': ['preset_deepseek_v4_flash']}).status_code, 200)
+
+    def test_parse_csv_gbk_and_custom_mapping(self):
+        gbk_csv = '题型,题面,选项A,选项B,选项C,参考结果\n单选,我国首都是哪里?,上海,北京,广州,B\n'.encode('gb18030')
+        parsed = self.qb.parse_question_bank_file(
+            gbk_csv, 'bank.csv',
+            column_mapping={'question': '题面', 'answer': '参考结果', 'option_columns': ['选项A', '选项B', '选项C'], 'type': '题型'},
+        )
+        self.assertEqual(parsed['detected_format'], 'csv')
+        self.assertEqual(parsed['valid_count'], 1)
+        item = parsed['items'][0]
+        self.assertEqual(item['q_type'], 'single')
+        self.assertEqual(item['options'], ['上海', '北京', '广州'])
+        self.assertEqual(item['answer'], 'B')
+
+        headerless = '1+1等于几？,2\n2+2等于几？,4\n'.encode('utf-8')
+        parsed_no_header = self.qb.parse_question_bank_file(headerless, 'plain.csv', has_header=False)
+        self.assertEqual(parsed_no_header['valid_count'], 2)
+        self.assertEqual(parsed_no_header['items'][0]['question'], '1+1等于几？')
+        self.assertEqual(parsed_no_header['items'][0]['answer'], '2')
+
+    def test_parse_json_formats_and_jsonl(self):
+        dict_bank = json.dumps({'我国首都是？': '北京', '水的化学式是？': 'H2O'}, ensure_ascii=False).encode('utf-8')
+        parsed_dict = self.qb.parse_question_bank_file(dict_bank, 'kv.json')
+        self.assertEqual(parsed_dict['valid_count'], 2)
+
+        wrapper_bank = json.dumps({
+            'questions': [
+                {'type': 'single', 'title': '哪门语言以缩进划分代码块？',
+                 'options': {'B': 'Python', 'A': 'Java', 'C': 'C'}, 'answer': 'B'},
+                {'type': 'multiple', 'title': '以下属于直辖市的是？',
+                 'options': ['北京', '天津', '南京', '重庆'], 'answer': ['A', 'B', 'D']},
+            ]
+        }, ensure_ascii=False).encode('utf-8')
+        parsed_wrap = self.qb.parse_question_bank_file(wrapper_bank, 'wrap.json')
+        self.assertEqual(parsed_wrap['valid_count'], 2)
+        # dict options 应按 A/B/C 顺序排列，确保 B -> Python
+        self.assertEqual(parsed_wrap['items'][0]['options'], ['Java', 'Python', 'C'])
+        self.assertEqual(parsed_wrap['items'][1]['answer'], 'A#B#D')
+
+        jsonl_raw = (
+            '{"question": "地球绕太阳公转", "options": ["正确", "错误"], "answer": true}\n'
+            '{"question": "光速约为每秒多少万千米", "answer": 30}\n'
+        ).encode('utf-8')
+        parsed_jsonl = self.qb.parse_question_bank_file(jsonl_raw, 'data.jsonl')
+        self.assertEqual(parsed_jsonl['detected_format'], 'jsonl')
+        self.assertEqual(parsed_jsonl['items'][0]['q_type'], 'judgement')
+        self.assertEqual(parsed_jsonl['items'][0]['answer'], '正确')
+        self.assertEqual(parsed_jsonl['items'][1]['answer'], '30')
+
+    def test_parse_xlsx_multisheet_and_security(self):
+        xlsx_bytes = _build_minimal_xlsx([
+            ('说明', [['使用说明'], ['请切换至题库表']]),
+            ('题库', [
+                ['题型', '题目', '选项', '答案', '解析'],
+                ['单选', '2 + 3 = ?', '4 | 5 | 6', 5.0, ('inline', '基本加法')],
+                ['判断', '1 大于 2', '正确 | 错误', False, ''],
+            ]),
+        ])
+        parsed = self.qb.parse_question_bank_file(xlsx_bytes, 'my_bank.xlsx', sheet_name='题库')
+        self.assertEqual(parsed['detected_format'], 'excel')
+        self.assertEqual(parsed['sheet_names'], ['说明', '题库'])
+        self.assertEqual(parsed['selected_sheet'], '题库')
+        self.assertEqual(parsed['valid_count'], 2)
+        self.assertEqual(parsed['items'][0]['answer'], '5')
+        self.assertEqual(parsed['items'][0]['explanation'], '基本加法')
+        self.assertEqual(parsed['items'][1]['answer'], 'FALSE')
+        self.manager.import_items(parsed['items'], bank_name='xlsx测试')
+        j_hit = self.manager.match_question('1 大于 2', ['正确', '错误'], 'judgement', record_hit=False)
+        self.assertTrue(j_hit['matched'])
+        self.assertEqual(j_hit['best_match']['resolved_answer'], '错误')
+
+        # 拒绝旧版 .xls（无 xlrd 环境时给出友好中文提示）
+        with patch.dict('sys.modules', {'xlrd': None}):
+            with self.assertRaisesRegex(ValueError, '另存为 .xlsx'):
+                self.qb.parse_question_bank_file(b'fake-xls', 'legacy.xls')
+
+        # 拒绝含 XXE/DOCTYPE 的恶意 xlsx
+        import io
+        import zipfile
+        bad_buf = io.BytesIO()
+        with zipfile.ZipFile(bad_buf, 'w') as zf:
+            zf.writestr('xl/workbook.xml', '<!DOCTYPE foo [<!ENTITY xxe "bad">]><workbook/>')
+        with self.assertRaisesRegex(ValueError, '不安全的 XML'):
+            self.qb.parse_question_bank_file(bad_buf.getvalue(), 'bad.xlsx')
+
+    def test_answer_routing_thresholds_shuffle_and_ai_fallback(self):
+        import io
+        # 鉴权检查
+        self.assertEqual(self.client.get('/api/question-banks').status_code, 401)
+        self.assertEqual(self.client.get('/api/question-banks', headers=self.answer).status_code, 403)
+
+        csv_content = (
+            '题型,题目,选项A,选项B,选项C,选项D,答案,解析\n'
+            '单选,下列关于Python的说法正确的是,编译型语言,使用缩进划分代码块,只能写前端,不支持类,B,Python用缩进\n'
+            '单选,下面哪门语言是C语言,C,C++,Java,Go,C,注意答案本身是字母C\n'
+            '多选,以下属于直辖市的有,北京,天津,南京,重庆,A#B#D,四个直辖市\n'
+            '单选,缺少选项但只有字母答案的题,,,,,A,\n'
+            '填空,解方程 x+1=2 得 x=,,,, ,1,\n'
+        ).encode('utf-8-sig')
+
+        # 预览
+        preview = self.client.post(
+            '/api/question-banks/import/preview',
+            headers=self.admin,
+            data={'file': (io.BytesIO(csv_content), 'sample.csv')},
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(preview.status_code, 200, preview.json)
+        self.assertEqual(preview.json['valid_count'], 5)
+        self.assertTrue(any('仅包含选项字母' in w for w in preview.json['warnings']))
+
+        # 导入
+        imported = self.client.post(
+            '/api/question-banks/import',
+            headers=self.admin,
+            data={'file': (io.BytesIO(csv_content), 'sample.csv'), 'bank_name': '测试题库'},
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(imported.status_code, 201, imported.json)
+        bank_id = imported.json['bank']['id']
+        self.assertEqual(imported.json['imported'], 5)
+
+        # 重复导入 skip
+        dup_skip = self.client.post(
+            '/api/question-banks/import',
+            headers=self.admin,
+            data={'file': (io.BytesIO(csv_content), 'sample.csv'), 'bank_id': str(bank_id), 'deduplicate': 'skip'},
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(dup_skip.json['skipped'], 5)
+        self.assertEqual(dup_skip.json['imported'], 0)
+
+        # 配置阈值：题目 >= 85%，选项 >= 80%
+        self.assertEqual(self.client.put('/api/question-banks/settings', headers=self.admin, json={
+            'question_match_threshold': 85,
+            'option_match_threshold': 80,
+            'match_logic': 'and',
+        }).status_code, 200)
+
+        # 1. 乱序选项命中题库，不调用 AI，且字母答案 B 精确映射到乱序后的正确选项文本
+        with patch.object(self.service, '_call_custom_model') as mock_ai:
+            hit = self.client.post('/api/answer', headers=self.answer, json={
+                'question': '1. 下列关于Python的说法正确的是？',
+                'type': 'single',
+                'options': ['不支持类', '编译型语言', '使用缩进划分代码块', '只能写前端'],
+            })
+            self.assertEqual(hit.status_code, 200, hit.json)
+            self.assertTrue(hit.json['bank_hit'])
+            self.assertEqual(hit.json['source'], 'user_bank')
+            self.assertEqual(hit.json['answer'], '使用缩进划分代码块')
+            self.assertEqual(hit.json['ocs_format'][1], '使用缩进划分代码块')
+            self.assertFalse(hit.json['ocs_format'][2]['ai'])
+            self.assertTrue(hit.json['ocs_format'][2]['from_bank'])
+            mock_ai.assert_not_called()
+
+        # 2. 选项文本本身为字母 "C" 且答案是 "C" 时，应命中 "C" 而不是索引 2 ("Java")
+        with patch.object(self.service, '_call_custom_model') as mock_ai:
+            hit_c = self.client.post('/api/answer', headers=self.answer, json={
+                'question': '下面哪门语言是C语言',
+                'type': 'single',
+                'options': ['Java', 'Go', 'C', 'C++'],
+            })
+            self.assertEqual(hit_c.status_code, 200)
+            self.assertTrue(hit_c.json['bank_hit'])
+            self.assertEqual(hit_c.json['answer'], 'C')
+            mock_ai.assert_not_called()
+
+        # 3. 多选题乱序命中，返回 # 连接
+        with patch.object(self.service, '_call_custom_model') as mock_ai:
+            hit_multi = self.client.post('/api/answer', headers=self.answer, json={
+                'question': '以下属于直辖市的有',
+                'type': 'multiple',
+                'options': ['重庆', '南京', '北京', '天津'],
+            })
+            self.assertEqual(hit_multi.status_code, 200)
+            self.assertTrue(hit_multi.json['bank_hit'])
+            self.assertEqual(set(hit_multi.json['answer'].split('#')), {'北京', '天津', '重庆'})
+            mock_ai.assert_not_called()
+
+        # 4. 题目命中 100%，但选项相似度低于阈值 -> 直接回退 AI
+        with patch.object(self.service, '_call_custom_model', return_value=(
+            None, '全新选项一', {'prompt_tokens': 10, 'completion_tokens': 3}, False,
+        )) as mock_ai:
+            miss_opt = self.client.post('/api/answer', headers=self.answer, json={
+                'question': '下列关于Python的说法正确的是',
+                'type': 'single',
+                'options': ['全新选项一', '全新选项二', '全新选项三', '全新选项四'],
+            })
+            self.assertEqual(miss_opt.status_code, 200)
+            self.assertFalse(miss_opt.json['bank_hit'])
+            self.assertEqual(miss_opt.json['source'], 'ai')
+            self.assertEqual(miss_opt.json['answer'], '全新选项一')
+            mock_ai.assert_called_once()
+
+        # 5. 题目低于阈值 -> 直接回退 AI
+        with patch.object(self.service, '_call_custom_model', return_value=(
+            None, 'AI答案', {'prompt_tokens': 10, 'completion_tokens': 3}, False,
+        )) as mock_ai:
+            miss_q = self.client.post('/api/answer', headers=self.answer, json={
+                'question': '完全不相关的一道新题目',
+                'type': 'single',
+                'options': ['选项1', '选项2'],
+            })
+            self.assertEqual(miss_q.status_code, 200)
+            self.assertFalse(miss_q.json['bank_hit'])
+            self.assertEqual(miss_q.json['answer'], 'AI答案')
+            mock_ai.assert_called_once()
+
+        # 6. 纯字母答案但题库无选项 -> 安全跳过，回退 AI
+        with patch.object(self.service, '_call_custom_model', return_value=(
+            None, '乙', {'prompt_tokens': 5, 'completion_tokens': 1}, False,
+        )) as mock_ai:
+            miss_letter = self.client.post('/api/answer', headers=self.answer, json={
+                'question': '缺少选项但只有字母答案的题',
+                'type': 'single',
+                'options': ['甲', '乙'],
+            })
+            self.assertEqual(miss_letter.status_code, 200)
+            self.assertFalse(miss_letter.json['bank_hit'])
+            self.assertEqual(miss_letter.json['answer'], '乙')
+            mock_ai.assert_called_once()
+
+        # 7. 数学运算符保留：x-1=2 不应被误判为 100% 匹配 x+1=2
+        test_math = self.client.post('/api/question-banks/test-match', headers=self.admin, json={
+            'question': '解方程 x-1=2 得 x=',
+            'type': 'completion',
+            'override_settings': {'question_match_threshold': 100},
+        })
+        self.assertEqual(test_math.status_code, 200)
+        self.assertFalse(test_math.json['matched'])
+
+        # 8. 含图片题目默认跳过题库直接请求 AI
+        with patch.object(self.service, '_call_custom_model', return_value=(
+            None, '使用缩进划分代码块', {'prompt_tokens': 20, 'completion_tokens': 5}, False,
+        )) as mock_ai:
+            img_req = self.client.post('/api/answer', headers=self.answer, json={
+                'question': '下列关于Python的说法正确的是',
+                'type': 'single',
+                'options': ['编译型语言', '使用缩进划分代码块', '只能写前端', '不支持类'],
+                'images': [PNG_DATA],
+            })
+            self.assertEqual(img_req.status_code, 200)
+            self.assertFalse(img_req.json['bank_hit'])
+            mock_ai.assert_called_once()
+
+        # 9. 答题记录包含用户题库命中条目，导出与模板接口可用
+        rows = self.client.get('/api/csv', headers=self.admin).json['data']
+        self.assertTrue(any(row['提供商'] == 'USER_BANK' and row['模型'] == '用户题库' for row in rows))
+
+        exported_json = self.client.get(f'/api/question-banks/{bank_id}/export?format=json', headers=self.admin)
+        self.assertEqual(exported_json.status_code, 200)
+        self.assertEqual(len(json.loads(exported_json.get_data(as_text=True))['questions']), 5)
+
+        exported_csv = self.client.get(f'/api/question-banks/{bank_id}/export?format=csv', headers=self.admin)
+        self.assertEqual(exported_csv.status_code, 200)
+        self.assertIn('下列关于Python的说法正确的是', exported_csv.get_data(as_text=True))
+
+        template_csv = self.client.get('/api/question-banks/template?format=csv', headers=self.admin)
+        self.assertEqual(template_csv.status_code, 200)
+        self.assertIn('我国的首都是哪个城市', template_csv.get_data(as_text=True))
+
+        # 10. 手动新增、编辑、删除条目 & 健康检查统计
+        added = self.client.post('/api/question-banks/entries', headers=self.admin, json={
+            'bank_id': bank_id, 'q_type': 'completion', 'question': '手动题目', 'answer': '手动答案',
+        })
+        self.assertEqual(added.status_code, 201)
+        entry_id = added.json['entry']['id']
+        self.assertEqual(self.client.put(f'/api/question-banks/entries/{entry_id}', headers=self.admin,
+                                         json={'answer': '新答案'}).json['entry']['answer'], '新答案')
+        self.assertEqual(self.client.get('/api/health').json['question_bank_entry_count'], 6)
+        self.assertEqual(self.client.delete(f'/api/question-banks/entries/{entry_id}', headers=self.admin).status_code, 200)
+        self.assertEqual(self.client.delete(f'/api/question-banks/{bank_id}', headers=self.admin).status_code, 200)
+        self.assertEqual(self.client.get('/api/health').json['question_bank_count'], 0)
 
 
 if __name__ == '__main__':

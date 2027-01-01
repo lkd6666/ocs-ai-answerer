@@ -60,7 +60,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, provide, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Connection, Grid, Link, Histogram, Document, Setting, Monitor, Sunny, Moon, Odometer, Guide } from '@element-plus/icons-vue'
+import { Collection, Connection, Grid, Link, Histogram, Document, Setting, Monitor, Sunny, Moon, Odometer, Guide } from '@element-plus/icons-vue'
 import AuthDialog from './components/AuthDialog.vue'
 import api from './utils/axios'
 import { clearApiKey, getApiKey, saveApiKey } from './utils/auth'
@@ -70,6 +70,7 @@ const primary = [
   { path: '/config', label: '服务概览', icon: Odometer },
   { path: '/providers', label: '供应商管理', icon: Connection },
   { path: '/models', label: '模型管理', icon: Grid },
+  { path: '/banks', label: '用户题库', icon: Collection },
   { path: '/ocs', label: 'OCS 接入', icon: Link },
   { path: '/viewer', label: '答题记录', icon: Histogram },
 ]

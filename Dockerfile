@@ -10,7 +10,7 @@ FROM python:3.11-slim
 WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
-COPY ocs_ai_answerer_advanced.py ./
+COPY ocs_ai_answerer_advanced.py question_bank.py ./
 COPY --from=frontend /build/dist ./dist
 
 WORKDIR /app/data

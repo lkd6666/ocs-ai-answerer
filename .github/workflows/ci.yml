@@ -49,7 +49,7 @@ jobs:
           python -m pip install -r requirements.txt
 
       - name: 检查 Python 脚本语法
-        run: python -m py_compile ocs_ai_answerer_advanced.py build_exe.py test_ocs_integration.py
+        run: python -m py_compile ocs_ai_answerer_advanced.py question_bank.py build_exe.py test_ocs_integration.py
 
       - name: 运行后端集成测试
         run: python -m unittest test_ocs_integration -v

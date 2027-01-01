@@ -62,6 +62,12 @@ from flask_cors import CORS
 from openai import Omit, OpenAI
 from dotenv import load_dotenv
 from werkzeug.security import check_password_hash, generate_password_hash
+from question_bank import (
+    DEFAULT_QUESTION_BANK_FILE,
+    QUESTION_TYPE_LABELS as BANK_QUESTION_TYPE_LABELS,
+    QuestionBankManager,
+    parse_question_bank_file,
+)
 
 ENV_FILE = Path(os.getenv('OCS_ENV_FILE', '.env')).resolve()
 load_dotenv(ENV_FILE)
@@ -1296,6 +1302,7 @@ class SecurityManager:
 
 
 security_manager = SecurityManager()
+question_bank_manager = QuestionBankManager(os.getenv('OCS_QUESTION_BANK_FILE', DEFAULT_QUESTION_BANK_FILE))
 
 
 def get_request_token(scope='admin'):
@@ -2458,6 +2465,56 @@ def request_gemini(client, model, messages, requested_reasoning):
     )
 
 
+def _responses_error_message(error_obj: Any, fallback: str = 'Responses 流式请求失败') -> str:
+    if error_obj is None:
+        return fallback
+    if isinstance(error_obj, dict):
+        return str(error_obj.get('message') or error_obj.get('code') or fallback)
+    return str(getattr(error_obj, 'message', None) or getattr(error_obj, 'code', None) or fallback)
+
+
+def call_responses_api_with_stream_fallback(client: OpenAI, params: Dict[str, Any]):
+    """调用 OpenAI Responses API；若上游要求流式（非流式返回 400），自动以 SSE 流式重试并还原结果。"""
+    try:
+        response = client.responses.create(**params)
+    except Exception as error:
+        if getattr(error, 'status_code', None) != 400 or params.get('stream'):
+            raise
+        logger.info("Responses 非流式请求返回 400，尝试改用 stream=True 重试")
+        stream_params = {**params, 'stream': True}
+        completed_response = None
+        text_deltas: List[str] = []
+        reasoning_deltas: List[str] = []
+        with client.responses.create(**stream_params) as stream:
+            for event in stream:
+                event_type = getattr(event, 'type', None)
+                if event_type in ('response.completed', 'response.incomplete'):
+                    completed_response = getattr(event, 'response', None)
+                elif event_type == 'response.failed':
+                    failed_resp = getattr(event, 'response', None)
+                    raise NativeModelError(502, _responses_error_message(getattr(failed_resp, 'error', None)))
+                elif event_type == 'error':
+                    raise NativeModelError(502, _responses_error_message(event))
+                elif event_type == 'response.output_text.delta':
+                    delta = getattr(event, 'delta', '')
+                    if delta:
+                        text_deltas.append(delta)
+                elif event_type in ('response.reasoning_summary_text.delta', 'response.reasoning_text.delta'):
+                    delta = getattr(event, 'delta', '')
+                    if delta:
+                        reasoning_deltas.append(delta)
+        if completed_response is not None:
+            reasoning = extract_reasoning_from_responses_api(completed_response) or (''.join(reasoning_deltas).strip() or None)
+            answer = extract_text_from_responses_api(completed_response) or ''.join(text_deltas).strip()
+            return completed_response, reasoning, answer
+        fallback_answer = ''.join(text_deltas).strip()
+        if not fallback_answer:
+            raise error
+        return None, (''.join(reasoning_deltas).strip() or None), fallback_answer
+
+    return response, extract_reasoning_from_responses_api(response), extract_text_from_responses_api(response)
+
+
 def request_model(model, prompt, image_items=None, force_reasoning=False, timeout=None):
     messages = build_multimodal_messages(prompt, image_items)
     requested_reasoning = force_reasoning and model.get('supports_reasoning', False)
@@ -2480,9 +2537,9 @@ def request_model(model, prompt, image_items=None, force_reasoning=False, timeou
             params["max_output_tokens"] = limit
         if requested_reasoning:
             effort = str(effort).lower()
-            if effort in {'ultra', 'max'}:
+            if effort == 'ultra':
                 effort = 'xhigh'
-            if effort not in {'minimal', 'low', 'medium', 'high', 'xhigh'}:
+            if effort not in {'minimal', 'low', 'medium', 'high', 'xhigh', 'max'}:
                 effort = 'medium'
             params["reasoning"] = {"effort": effort}
         elif host == 'api.deepseek.com':
@@ -2508,15 +2565,14 @@ def request_model(model, prompt, image_items=None, force_reasoning=False, timeou
             params['extra_headers'] = {'Authorization': Omit()}
         client = OpenAI(api_key=api_key or 'unused', base_url=model['base_url'], http_client=http_client, max_retries=0)
         if use_responses:
-            response = client.responses.create(**params)
-            reasoning = extract_reasoning_from_responses_api(response)
-            answer = extract_text_from_responses_api(response)
+            response, reasoning, answer = call_responses_api_with_stream_fallback(client, params)
         else:
             response = client.chat.completions.create(**params)
             reasoning = extract_reasoning_from_chat_completions(response)
             answer = extract_text_from_chat_completions(response)
 
-    return reasoning, answer, extract_usage_from_response(response, responses=use_responses), bool(reasoning or requested_reasoning)
+    usage = extract_usage_from_response(response, responses=use_responses) if response is not None else model_usage()
+    return reasoning, answer, usage, bool(reasoning or requested_reasoning)
 
 
 def _call_custom_model(model_id: str, prompt: str, image_urls: List[str] = None,
@@ -2795,6 +2851,139 @@ def answer_question():
             "normalized_options": options,
             "image_items": image_items,
         })
+
+        # 优先尝试用户题库匹配；达到阈值则直接返回，低于阈值直接回退至 AI
+        bank_result = question_bank_manager.match_question(
+            question=question,
+            options=options,
+            q_type=q_type,
+            has_images=bool(image_items),
+            record_hit=True,
+            top_k=1,
+        )
+        if bank_result.get('matched') and bank_result.get('best_match'):
+            match = bank_result['best_match']
+            resolved_answer = match['resolved_answer']
+            q_score = match['question_score']
+            o_score = match['option_score']
+            q_threshold = match['question_threshold']
+            o_threshold = match['option_threshold']
+            bank_name = match['bank_name']
+            total_time = time.time() - start_time
+            usage = model_usage()
+            g.answer_usage = usage
+
+            score_detail = f"题目相似度 {q_score:.1f}%（阈值 ≥ {q_threshold:g}%）"
+            tag_score = f"题目 {q_score:.0f}%"
+            tag_title = f"题目 ≥ {q_threshold:g}%"
+            if o_score is not None:
+                score_detail += f"，选项相似度 {o_score:.1f}%（阈值 ≥ {o_threshold:g}%）"
+                tag_score += f" · 选项 {o_score:.0f}%"
+                tag_title += f"，选项 ≥ {o_threshold:g}%"
+            note = f"命中用户题库「{bank_name}」：{score_detail}"
+            if match.get('explanation'):
+                note += f"\n解析：{match['explanation']}"
+
+            logger.info("命中用户题库 [%s]：%s（%.3f 秒）", request_id, note.splitlines()[0], total_time)
+
+            if question_bank_manager.get_settings().get('log_hits', True):
+                save_to_csv(
+                    question=question,
+                    options=options,
+                    q_type=q_type_name,
+                    raw_answer=match['bank_answer'],
+                    reasoning=note,
+                    processed_answer=resolved_answer,
+                    ai_time=0.0,
+                    total_time=total_time,
+                    model_name='用户题库',
+                    reasoning_used=False,
+                    prompt_tokens=None,
+                    completion_tokens=None,
+                    total_tokens=None,
+                    provider='USER_BANK',
+                    detail=build_answer_detail(prompt_question, prompt_options, image_items) if image_items else None,
+                )
+
+            tags = [
+                {
+                    "text": "用户题库",
+                    "title": f"命中题库：{bank_name}",
+                    "color": "green",
+                },
+                {
+                    "text": tag_score,
+                    "title": tag_title,
+                    "color": "blue",
+                },
+            ]
+            ocs_format = [
+                question,
+                resolved_answer,
+                {
+                    "ai": False,
+                    "from_bank": True,
+                    "bank_id": match['bank_id'],
+                    "bank_name": bank_name,
+                    "question_score": q_score,
+                    "option_score": o_score,
+                    "tags": tags,
+                    "model": "用户题库",
+                    "provider": "USER_BANK",
+                    "reasoning_used": False,
+                    "ai_time": 0.0,
+                    "total_time": round(total_time, 4),
+                    "usage": usage,
+                },
+            ]
+            write_request_trace("question_bank_hit", request_id, {
+                "question_type": q_type,
+                "question": question,
+                "bank_id": match['bank_id'],
+                "bank_name": bank_name,
+                "question_score": q_score,
+                "option_score": o_score,
+                "resolved_answer": resolved_answer,
+            })
+            return jsonify({
+                "success": True,
+                "source": "user_bank",
+                "bank_hit": True,
+                "bank_match": {
+                    "bank_id": match['bank_id'],
+                    "bank_name": bank_name,
+                    "entry_id": match['entry_id'],
+                    "question_score": q_score,
+                    "option_score": o_score,
+                    "question_threshold": q_threshold,
+                    "option_threshold": o_threshold,
+                    "explanation": match.get('explanation', ''),
+                },
+                "question": question,
+                "answer": resolved_answer,
+                "ocs_answer": resolved_answer,
+                "type": q_type,
+                "raw_answer": match['bank_answer'],
+                "model": "用户题库",
+                "provider": "USER_BANK",
+                "reasoning_used": False,
+                "ai_time": 0.0,
+                "total_time": round(total_time, 4),
+                "usage": usage,
+                "ocs_format": ocs_format,
+            })
+
+        best_candidate = bank_result.get('best_candidate')
+        write_request_trace("question_bank_miss", request_id, {
+            "reason": bank_result.get('reason', ''),
+            "best_candidate": {
+                "bank_name": best_candidate['bank_name'],
+                "question_score": best_candidate['question_score'],
+                "option_score": best_candidate['option_score'],
+                "reject_reason": best_candidate['reject_reason'],
+            } if best_candidate else None,
+        })
+
         prompt = PromptBuilder.build_prompt(prompt_question, prompt_options, q_type, use_option_labels=use_option_labels)
 
         # 确定是否启用思考模式
@@ -2999,6 +3188,8 @@ def answer_question():
         
         return jsonify({
             "success": True,
+            "source": "ai",
+            "bank_hit": False,
             "question": question,
             "answer": processed_answer,
             "ocs_answer": ocs_answer,
@@ -3031,6 +3222,7 @@ def answer_question():
 def health_check():
     """健康检查"""
     runtime = custom_model_manager.get_runtime_summary()
+    bank_summary = question_bank_manager.get_summary()
     return jsonify({
         "status": "ok" if runtime.get('can_answer_any') else "error",
         "service": "OCS AI Answerer (Multi-Model)",
@@ -3043,6 +3235,9 @@ def health_check():
         "enabled_model_count": runtime.get('enabled_model_count', 0),
         "ready_question_types": runtime.get('ready_question_types', []),
         "has_multimodal_model": runtime.get('has_multimodal_model', False),
+        "question_bank_enabled": bank_summary['enabled'],
+        "question_bank_count": bank_summary['bank_count'],
+        "question_bank_entry_count": bank_summary['entry_count'],
         "init_error": runtime.get('init_error')
     })
 
@@ -4308,6 +4503,402 @@ def export_ocs_config():
         "handler": "return (res) => res.success && Array.isArray(res.ocs_format) ? res.ocs_format : []",
     }
     return jsonify(config=[wrapper])
+
+
+# ==================== 用户题库管理 API ====================
+
+def _parse_optional_json_field(raw_value: str, label: str):
+    if not raw_value:
+        return None
+    try:
+        return json.loads(raw_value)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f'{label} 不是有效的 JSON。') from exc
+
+
+def _parse_optional_bool_field(raw_value: Optional[str]) -> Optional[bool]:
+    if raw_value is None or raw_value == '' or str(raw_value).lower() == 'auto':
+        return None
+    text = str(raw_value).strip().lower()
+    if text in ('true', '1', 'yes'):
+        return True
+    if text in ('false', '0', 'no'):
+        return False
+    return None
+
+
+@app.route('/api/question-banks/settings', methods=['GET', 'PUT'])
+@require_auth
+def manage_question_bank_settings():
+    if request.method == 'GET':
+        return jsonify(settings=question_bank_manager.get_settings())
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error='需要 JSON 请求对象'), 400
+    try:
+        settings = question_bank_manager.update_settings(payload)
+        return jsonify(success=True, settings=settings)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@app.route('/api/question-banks', methods=['GET', 'POST'])
+@require_auth
+def manage_question_banks():
+    if request.method == 'GET':
+        return jsonify(
+            banks=question_bank_manager.list_banks(),
+            summary=question_bank_manager.get_summary(),
+            settings=question_bank_manager.get_settings(),
+        )
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error='需要 JSON 请求对象'), 400
+    try:
+        bank = question_bank_manager.create_bank(
+            payload.get('name', ''),
+            description=payload.get('description', ''),
+            source_filename='',
+            source_format='manual',
+            enabled=bool(payload.get('enabled', True)),
+            priority=payload.get('priority', 0),
+            question_threshold=payload.get('question_threshold'),
+            option_threshold=payload.get('option_threshold'),
+        )
+        return jsonify(success=True, bank=bank), 201
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@app.route('/api/question-banks/<int:bank_id>', methods=['PUT', 'DELETE'])
+@require_auth
+def manage_question_bank(bank_id):
+    if request.method == 'DELETE':
+        if not question_bank_manager.delete_bank(bank_id):
+            return jsonify(error='题库不存在'), 404
+        return jsonify(success=True)
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error='需要 JSON 请求对象'), 400
+    try:
+        bank = question_bank_manager.update_bank(bank_id, payload)
+        return jsonify(success=True, bank=bank)
+    except KeyError:
+        return jsonify(error='题库不存在'), 404
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@app.post('/api/question-banks/import/preview')
+@require_auth
+def preview_question_bank_import():
+    uploaded = request.files.get('file')
+    if not uploaded or not uploaded.filename:
+        return jsonify(error='请选择要导入的题库文件'), 400
+    try:
+        raw = uploaded.read()
+        sheet_name = (request.form.get('sheet_name') or '').strip() or None
+        options_separator = (request.form.get('options_separator') or 'auto').strip()
+        column_mapping = _parse_optional_json_field(request.form.get('column_mapping', ''), '列映射')
+        has_header = _parse_optional_bool_field(request.form.get('has_header'))
+        parsed = parse_question_bank_file(
+            raw,
+            uploaded.filename,
+            sheet_name=sheet_name,
+            column_mapping=column_mapping,
+            options_separator=options_separator,
+            has_header=has_header,
+            settings=question_bank_manager.get_settings(),
+        )
+        parsed.pop('items', None)
+        parsed['filename'] = uploaded.filename
+        return jsonify(success=True, **parsed)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    except Exception:
+        logger.exception('预览题库文件失败')
+        return jsonify(error='解析题库文件失败，请检查文件格式'), 500
+
+
+@app.post('/api/question-banks/import')
+@require_auth
+def import_question_bank():
+    uploaded = request.files.get('file')
+    if not uploaded or not uploaded.filename:
+        return jsonify(error='请选择要导入的题库文件'), 400
+    try:
+        raw = uploaded.read()
+        sheet_name = (request.form.get('sheet_name') or '').strip() or None
+        options_separator = (request.form.get('options_separator') or 'auto').strip()
+        column_mapping = _parse_optional_json_field(request.form.get('column_mapping', ''), '列映射')
+        has_header = _parse_optional_bool_field(request.form.get('has_header'))
+        deduplicate = (request.form.get('deduplicate') or 'skip').strip()
+        bank_id_raw = (request.form.get('bank_id') or '').strip()
+        bank_id = int(bank_id_raw) if bank_id_raw else None
+        bank_name = (request.form.get('bank_name') or '').strip() or None
+        description = (request.form.get('description') or '').strip()
+        priority_raw = (request.form.get('priority') or '0').strip()
+        priority = int(priority_raw) if priority_raw else 0
+        q_threshold = (request.form.get('question_threshold') or '').strip() or None
+        o_threshold = (request.form.get('option_threshold') or '').strip() or None
+
+        parsed = parse_question_bank_file(
+            raw,
+            uploaded.filename,
+            sheet_name=sheet_name,
+            column_mapping=column_mapping,
+            options_separator=options_separator,
+            has_header=has_header,
+            settings=question_bank_manager.get_settings(),
+        )
+        result = question_bank_manager.import_items(
+            parsed['items'],
+            bank_id=bank_id,
+            bank_name=bank_name,
+            description=description,
+            source_filename=uploaded.filename,
+            source_format=parsed['detected_format'],
+            deduplicate=deduplicate,
+            question_threshold=q_threshold,
+            option_threshold=o_threshold,
+            priority=priority,
+        )
+        return jsonify(
+            success=True,
+            warnings=parsed['warnings'],
+            detected_format=parsed['detected_format'],
+            total_rows=parsed['total_rows'],
+            **result,
+        ), 201 if result['created_bank'] else 200
+    except KeyError:
+        return jsonify(error='目标题库不存在'), 404
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    except Exception:
+        logger.exception('导入题库文件失败')
+        return jsonify(error='导入题库失败，请检查文件格式'), 500
+
+
+@app.post('/api/question-banks/test-match')
+@require_auth
+def test_question_bank_match():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error='需要 JSON 请求对象'), 400
+    question = payload.get('question')
+    if not isinstance(question, str) or not question.strip():
+        return jsonify(error='请输入待测试的题目'), 400
+
+    raw_type = payload.get('type', 'single')
+    if isinstance(raw_type, str):
+        raw_type_cf = raw_type.strip().lower()
+        q_type = QUESTION_TYPES.get(int(raw_type_cf), 'single') if raw_type_cf.isdigit() else raw_type_cf
+    elif isinstance(raw_type, int):
+        q_type = QUESTION_TYPES.get(raw_type, 'single')
+    else:
+        q_type = 'single'
+    if q_type == 'judgment':
+        q_type = 'judgement'
+    if q_type not in ('single', 'multiple', 'judgement', 'completion', 'unknown'):
+        q_type = 'unknown'
+
+    options = payload.get('options', [])
+    if isinstance(options, str):
+        options = [line.strip() for line in options.splitlines() if line.strip()]
+    elif isinstance(options, list):
+        options = [str(item).strip() for item in options if item is not None and str(item).strip()]
+    else:
+        options = []
+
+    bank_id = payload.get('bank_id')
+    if bank_id in ('', None):
+        bank_id = None
+    else:
+        try:
+            bank_id = int(bank_id)
+        except (TypeError, ValueError):
+            return jsonify(error='题库 ID 无效'), 400
+
+    override_settings = payload.get('override_settings') if isinstance(payload.get('override_settings'), dict) else None
+    try:
+        result = question_bank_manager.match_question(
+            question=question.strip(),
+            options=options,
+            q_type=q_type,
+            has_images=bool(payload.get('has_images', False)),
+            record_hit=False,
+            ignore_enabled=True,
+            bank_id=bank_id,
+            override_settings=override_settings,
+            top_k=5,
+        )
+        return jsonify(success=True, **result)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@app.route('/api/question-banks/entries', methods=['GET', 'POST'])
+@require_auth
+def manage_question_bank_entries():
+    if request.method == 'GET':
+        bank_id_raw = request.args.get('bank_id', '').strip()
+        bank_id = None
+        if bank_id_raw:
+            try:
+                bank_id = int(bank_id_raw)
+            except ValueError:
+                return jsonify(error='题库 ID 无效'), 400
+        page = request.args.get('page', default=1, type=int) or 1
+        page_size = request.args.get('page_size', default=20, type=int) or 20
+        search = request.args.get('search', '')
+        q_type = request.args.get('type', '')
+        return jsonify(question_bank_manager.list_entries(
+            bank_id=bank_id, search=search, q_type=q_type, page=page, page_size=page_size,
+        ))
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error='需要 JSON 请求对象'), 400
+    try:
+        bank_id = int(payload.get('bank_id'))
+    except (TypeError, ValueError):
+        return jsonify(error='请选择所属题库'), 400
+    try:
+        entry = question_bank_manager.add_entry(bank_id, payload)
+        return jsonify(success=True, entry=entry), 201
+    except KeyError:
+        return jsonify(error='目标题库不存在'), 404
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@app.route('/api/question-banks/entries/<int:entry_id>', methods=['PUT', 'DELETE'])
+@require_auth
+def manage_question_bank_entry(entry_id):
+    if request.method == 'DELETE':
+        if not question_bank_manager.delete_entry(entry_id):
+            return jsonify(error='题目不存在'), 404
+        return jsonify(success=True)
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error='需要 JSON 请求对象'), 400
+    try:
+        entry = question_bank_manager.update_entry(entry_id, payload)
+        return jsonify(success=True, entry=entry)
+    except KeyError:
+        return jsonify(error='题目不存在'), 404
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@app.get('/api/question-banks/<int:bank_id>/export')
+@require_auth
+def export_question_bank(bank_id):
+    from urllib.parse import quote
+    export_format = (request.args.get('format') or 'json').strip().lower()
+    try:
+        bank, entries = question_bank_manager.export_bank(bank_id)
+    except KeyError:
+        return jsonify(error='题库不存在'), 404
+
+    safe_name = re.sub(r'[\\/:*?"<>|\r\n]+', '_', bank['name']).strip() or f'bank_{bank_id}'
+    if export_format == 'csv':
+        buffer = io.StringIO(newline='')
+        writer = csv.writer(buffer, lineterminator='\n')
+        writer.writerow(['题型', '题目', '选项', '答案', '解析'])
+        for entry in entries:
+            writer.writerow([
+                BANK_QUESTION_TYPE_LABELS.get(entry['q_type'], entry['q_type']),
+                entry['question'],
+                ' | '.join(entry['options']),
+                entry['answer'],
+                entry['explanation'],
+            ])
+        encoded_name = quote(f'{safe_name}.csv')
+        response = make_response('\ufeff' + buffer.getvalue())
+        response.headers['Content-Type'] = 'text/csv; charset=utf-8'
+        response.headers['Content-Disposition'] = f"attachment; filename=\"bank_{bank_id}.csv\"; filename*=UTF-8''{encoded_name}"
+        return response
+
+    payload = {
+        'name': bank['name'],
+        'description': bank['description'],
+        'questions': [
+            {
+                'type': entry['q_type'],
+                'question': entry['question'],
+                'options': entry['options'],
+                'answer': entry['answer'],
+                'explanation': entry['explanation'],
+            }
+            for entry in entries
+        ],
+    }
+    encoded_name = quote(f'{safe_name}.json')
+    response = make_response(json.dumps(payload, ensure_ascii=False, indent=2))
+    response.headers['Content-Type'] = 'application/json; charset=utf-8'
+    response.headers['Content-Disposition'] = f"attachment; filename=\"bank_{bank_id}.json\"; filename*=UTF-8''{encoded_name}"
+    return response
+
+
+@app.get('/api/question-banks/template')
+@require_auth
+def download_question_bank_template():
+    template_format = (request.args.get('format') or 'csv').strip().lower()
+    samples = [
+        {
+            'type': 'single',
+            'question': '我国的首都是哪个城市？',
+            'options': ['上海', '北京', '广州', '深圳'],
+            'answer': '北京',
+            'explanation': '中华人民共和国的首都是北京。',
+        },
+        {
+            'type': 'multiple',
+            'question': '以下属于直辖市的有？',
+            'options': ['北京', '天津', '南京', '重庆'],
+            'answer': '北京#天津#重庆',
+            'explanation': '我国共有四个直辖市：北京、天津、上海、重庆。',
+        },
+        {
+            'type': 'judgement',
+            'question': '地球绕着太阳公转。',
+            'options': ['正确', '错误'],
+            'answer': '正确',
+            'explanation': '',
+        },
+        {
+            'type': 'completion',
+            'question': '水的化学式是____。',
+            'options': [],
+            'answer': 'H2O',
+            'explanation': '',
+        },
+    ]
+    if template_format == 'json':
+        response = make_response(json.dumps({'questions': samples}, ensure_ascii=False, indent=2))
+        response.headers['Content-Type'] = 'application/json; charset=utf-8'
+        response.headers['Content-Disposition'] = 'attachment; filename="question_bank_template.json"'
+        return response
+
+    buffer = io.StringIO(newline='')
+    writer = csv.writer(buffer, lineterminator='\n')
+    writer.writerow(['题型', '题目', '选项A', '选项B', '选项C', '选项D', '答案', '解析'])
+    for item in samples:
+        opts = item['options'] + [''] * (4 - len(item['options']))
+        writer.writerow([
+            BANK_QUESTION_TYPE_LABELS[item['type']],
+            item['question'],
+            *opts[:4],
+            item['answer'],
+            item['explanation'],
+        ])
+    response = make_response('\ufeff' + buffer.getvalue())
+    response.headers['Content-Type'] = 'text/csv; charset=utf-8'
+    response.headers['Content-Disposition'] = 'attachment; filename="question_bank_template.csv"'
+    return response
 
 
 # ==================== Vue SPA 静态文件服务 ====================
