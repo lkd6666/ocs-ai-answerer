@@ -2,6 +2,17 @@
 
 每个版本记录相对于上一发行版交付的变化。历史版本以当时发布的代码为准。
 
+## v3.3.0 · 2027-01-01 · 用户题库与 Responses 流式兼容
+
+- 新增用户题库模块（`question_bank.py`）与「用户题库」工作台页面（`/banks`），支持零额外依赖解析导入 `.csv`、`.tsv`、`.json`、`.jsonl`/`.ndjson`、`.xlsx`/`.xlsm`（自动识别编码与中英文表头、多列选项 `A~F`、多工作表选择、手动列映射及去重策略）。
+- 支持配置题目与选项相似度阈值（0–100%）及匹配策略（同时达标 / 仅题目 / 任一达标），支持乱序选项一对一映射与字母答案还原；低于阈值或含图片题（默认）自动回退至 AI 模型，并支持将题库命中记录写入答题日志（`提供商=USER_BANK`）。
+- 新增用户题库管理接口（`/api/question-banks*`）、模板下载、JSON/CSV 导出、匹配测试工具及单题增删改；`/api/health` 返回题库启用状态与收录数量；`.gitignore` 忽略本地题库文件 `user_question_banks.sqlite3*`。
+- OpenAI Responses 协议新增 `stream=True` 自动回退兼容：非流式返回 `400` 时自动改用 SSE 流式重试并完整提取答案与 Token 用量。
+- OpenAI Responses 协议放开 `reasoning.effort: "max"` 原样透传（仅 `ultra` 映射为 `xhigh`）。
+- 同步更新 `Dockerfile` 与 GitHub Actions CI 检查清单，补充 `QuestionBankTests` 与 Responses 流式回退/`max` 档位集成测试。
+
+[与 v3.2.4 比较](https://github.com/lkd6666/ocs-ai-answerer/compare/v3.2.4...v3.3.0)
+
 ## v3.2.4 · 2026-12-23
 
 - 新增 GitHub Actions 自动测试、Windows x64 便携版构建与发版工作流，支持推送 `v*` 标签自动发布或手动触发构建。
