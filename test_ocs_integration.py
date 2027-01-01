@@ -1159,6 +1159,19 @@ class QuestionBankTests(unittest.TestCase):
             self.assertTrue(hit.json['ocs_format'][2]['from_bank'])
             mock_ai.assert_not_called()
 
+        # 1b. OCS 按行拆分的独立选项标签 ['A.', '...', 'B.', '...'] 不应拉低选项相似度
+        with patch.object(self.service, '_call_custom_model') as mock_ai:
+            hit_split_labels = self.client.post('/api/answer', headers=self.answer, json={
+                'question': '下列关于Python的说法正确的是',
+                'type': 'single',
+                'options': ['A.', '不支持类', 'B.', '编译型语言', 'C.', '使用缩进划分代码块', 'D.', '只能写前端'],
+            })
+            self.assertEqual(hit_split_labels.status_code, 200, hit_split_labels.json)
+            self.assertTrue(hit_split_labels.json['bank_hit'])
+            self.assertEqual(hit_split_labels.json['answer'], '使用缩进划分代码块')
+            self.assertEqual(hit_split_labels.json['bank_match']['option_score'], 100.0)
+            mock_ai.assert_not_called()
+
         # 2. 选项文本本身为字母 "C" 且答案是 "C" 时，应命中 "C" 而不是索引 2 ("Java")
         with patch.object(self.service, '_call_custom_model') as mock_ai:
             hit_c = self.client.post('/api/answer', headers=self.answer, json={
@@ -1277,6 +1290,196 @@ class QuestionBankTests(unittest.TestCase):
         self.assertEqual(self.client.delete(f'/api/question-banks/entries/{entry_id}', headers=self.admin).status_code, 200)
         self.assertEqual(self.client.delete(f'/api/question-banks/{bank_id}', headers=self.admin).status_code, 200)
         self.assertEqual(self.client.get('/api/health').json['question_bank_count'], 0)
+
+    def test_smart_guards_latex_relax_and_rag_injection(self):
+        items = [
+            {'q_type': 'single', 'question': '在型号KP10－12G中，数字12表示（ ）。',
+             'options': ['额定电压12V', '额定电流12A', '额定电压1200V', '额定电流1200A'], 'answer': 'C'},
+            {'q_type': 'single', 'question': '下列说法正确的是（ ）。',
+             'options': ['选项甲', '选项乙', '选项丙', '选项丁'], 'answer': 'A'},
+            {'q_type': 'single', 'question': '单相桥式全控整流电路阻性负载中，控制角α的移相范围为（ ）。',
+             'options': ['0~90°', '0~120°', '0~150°', '0~180°'], 'answer': 'D'},
+            {'q_type': 'judgement', 'question': '可控整流电路的输出电压U_{d}，其理论计算值比实测值大。',
+             'options': ['对', '错'], 'answer': '对'},
+            {'q_type': 'single', 'question': 'PWM控制技术的理论基础是（ ）',
+             'options': ['面积等效原理', '能量守恒定律', '欧姆定律', '电磁感应定律'], 'answer': 'A'},
+            {'q_type': 'single', 'question': '设直流侧电压为Ud，单相半桥逆变电路输出电压的幅值为（ ）',
+             'options': ['Ud', 'Ud/2', '2Ud', 'Ud/√2'], 'answer': 'B'},
+            {'q_type': 'single', 'question': '某题选项是公式图片，流过晶闸管电流有效值I_{T}为（ ）',
+             'options': ['[图片: https://mooc1.chaoxing.com/ananas/latex/p/1]', '[图片: https://mooc1.chaoxing.com/ananas/latex/p/2]'],
+             'answer': 'B'},
+        ]
+        self.manager.import_items(items, bank_name='智能算法测试')
+
+        # 1. 数字/型号守卫拦截 KP20-10 vs KP10-12G（但允许作为带警示的 RAG 参考）
+        kp_match = self.manager.match_question(
+            '在型号KP20－10中，数字10表示（ ）。',
+            ['额定电压10V', '额定电流10A', '额定电压1000V', '额定电流1000A'],
+            'single', record_hit=False,
+        )
+        self.assertFalse(kp_match['matched'])
+        self.assertFalse(kp_match['best_candidate']['guard_ok'])
+        self.assertIn('数值/型号', kp_match['best_candidate']['reject_reason'])
+
+        # 2. 极性/否定词守卫拦截“正确”vs“不正确”
+        neg_match = self.manager.match_question(
+            '下列说法不正确的是（ ）。',
+            ['选项甲', '选项乙', '选项丙', '选项丁'],
+            'single', record_hit=False,
+        )
+        self.assertFalse(neg_match['matched'])
+        self.assertFalse(neg_match['best_candidate']['guard_ok'])
+        self.assertIn('否定词', neg_match['best_candidate']['reject_reason'])
+
+        # 3. 成对专业限定词守卫拦截“三相”vs“单相”
+        phase_match = self.manager.match_question(
+            '三相桥式全控整流电路阻性负载中，控制角α的移相范围为（ ）。',
+            ['0~90°', '0~120°', '0~150°', '0~180°'],
+            'single', record_hit=False,
+        )
+        self.assertFalse(phase_match['matched'])
+        self.assertFalse(phase_match['best_candidate']['guard_ok'])
+        self.assertIn('限定词', phase_match['best_candidate']['reject_reason'])
+
+        # 4. LaTeX 规范化后 U_{d} 与 Ud 达成 100% 精确命中
+        latex_match = self.manager.match_question(
+            '可控整流电路的输出电压Ud，其理论计算值比实测值大。（ ）',
+            ['A.', '对', 'B.', '错'],
+            'judgement', record_hit=False,
+        )
+        self.assertTrue(latex_match['matched'])
+        self.assertEqual(latex_match['best_match']['question_score'], 100.0)
+        self.assertEqual(latex_match['best_match']['resolved_answer'], '对')
+
+        # 5. 去括号注释 + 唯一答案放宽规则命中 PWM（脉冲宽度调制）
+        pwm_match = self.manager.match_question(
+            'PWM（脉冲宽度调制）控制技术的理论基础是（ ）。',
+            ['A.', 'KVL', 'B.', 'KCL', 'C.', '安培定律', 'D.', '面积等效原理'],
+            'single', record_hit=False,
+        )
+        self.assertTrue(pwm_match['matched'])
+        self.assertEqual(pwm_match['best_match']['match_mode'], 'unique_answer_relax')
+        self.assertEqual(pwm_match['best_match']['resolved_answer'], '面积等效原理')
+
+        # 6. RAG 检索与 Prompt 注入：未达直返阈值的半桥逆变题应将 Ud/2 参考题注入 AI Prompt
+        captured_prompts = []
+
+        def fake_ai(model_id, prompt, image_urls=None, force_reasoning=False, image_items=None):
+            captured_prompts.append(prompt)
+            return None, 'Ud/2', {'prompt_tokens': 50, 'completion_tokens': 5}, False
+
+        with patch.object(self.service, '_call_custom_model', side_effect=fake_ai):
+            res = self.client.post('/api/answer', headers=self.answer, json={
+                'question': '单相半桥电压型逆变电路中，输入电压为Ud，则输出矩形波电压幅值应为( )',
+                'type': 'single',
+                'options': ['A.', 'Ud', 'B.', 'Ud/2', 'C.', '2Ud', 'D.', '0'],
+            })
+        self.assertEqual(res.status_code, 200, res.json)
+        self.assertFalse(res.json['bank_hit'])
+        self.assertGreaterEqual(res.json['rag_count'], 1)
+        self.assertTrue(any('Ud/2' == r['answer_text'] for r in res.json['rag_references']))
+        self.assertIn('参考答案：Ud/2', captured_prompts[0])
+        self.assertTrue(any(tag['text'].startswith('题库参考') for tag in res.json['ocs_format'][2]['tags']))
+
+        # 7. RAG 应跳过答案是公式图片 URL 的条目
+        img_refs = self.manager.find_rag_references(
+            '某题选项是公式图片，流过晶闸管电流有效值IT为（ ）',
+            ['Id', 'Id/2'], 'single', ignore_enabled=True,
+        )
+        self.assertTrue(all('[图片:' not in r['answer_text'] for r in img_refs))
+
+        # 8. 图片选项题若 OCS 将 A./B./C./D. 拆成独立行，/api/answer 应同步清理，避免编号成 A~H
+        seen_prompts = []
+
+        def fake_vision(model_id, prompt, image_urls=None, force_reasoning=False, image_items=None):
+            seen_prompts.append(prompt)
+            return None, 'D', {'prompt_tokens': 40, 'completion_tokens': 2}, False
+
+        with patch.object(self.service, '_call_custom_model', side_effect=fake_vision):
+            img_opt_res = self.client.post('/api/answer', headers=self.answer, json={
+                'question': '输出电压公式为（ ）',
+                'type': 'single',
+                'options': ['A.', 'https://cdn.example.test/1.png', 'B.', 'https://cdn.example.test/2.png',
+                            'C.', 'https://cdn.example.test/3.png', 'D.', 'https://cdn.example.test/4.png'],
+                'images': [PNG_DATA, PNG_DATA, PNG_DATA, PNG_DATA],
+                'suggestion_options': 'A.\n[图片1]\nB.\n[图片2]\nC.\n[图片3]\nD.\n[图片4]',
+            })
+        self.assertEqual(img_opt_res.status_code, 200, img_opt_res.json)
+        self.assertEqual(img_opt_res.json['answer'], 'D')
+        self.assertEqual(img_opt_res.json['ocs_answer'], 'https://cdn.example.test/4.png')
+        self.assertNotIn('H.', seen_prompts[0])
+        self.assertIn('D. [图片4]', seen_prompts[0])
+
+    def test_flatten_transparent_png_to_white_background(self):
+        import struct
+        import zlib
+        from base64 import b64decode
+
+        def make_png(width, height, color_type, rows, *, plte=b'', trns=b''):
+            raw = b''.join(b'\x00' + row for row in rows)
+            def chunk(ctype, body):
+                crc = zlib.crc32(ctype + body) & 0xffffffff
+                return struct.pack('>I', len(body)) + ctype + body + struct.pack('>I', crc)
+            ihdr = struct.pack('>IIBBBBB', width, height, 8, color_type, 0, 0, 0)
+            parts = [b'\x89PNG\r\n\x1a\n', chunk(b'IHDR', ihdr)]
+            if plte:
+                parts.append(chunk(b'PLTE', plte))
+            if trns:
+                parts.append(chunk(b'tRNS', trns))
+            parts.append(chunk(b'IDAT', zlib.compress(raw)))
+            parts.append(chunk(b'IEND', b''))
+            return 'data:image/png;base64,' + b64encode(b''.join(parts)).decode('ascii')
+
+        def decode_rgb_pixels(data_url):
+            raw = b64decode(data_url.split(',', 1)[1])
+            self.assertTrue(raw.startswith(b'\x89PNG\r\n\x1a\n'))
+            pos = 8
+            ihdr = None
+            idat = b''
+            while pos + 8 <= len(raw):
+                length, ctype = struct.unpack('>I4s', raw[pos:pos + 8])
+                pos += 8
+                body = raw[pos:pos + length]
+                crc_got = struct.unpack('>I', raw[pos + length:pos + length + 4])[0]
+                self.assertEqual(crc_got, zlib.crc32(ctype + body) & 0xffffffff)
+                pos += length + 4
+                if ctype == b'IHDR':
+                    ihdr = struct.unpack('>IIBBBBB', body)
+                elif ctype == b'IDAT':
+                    idat += body
+                elif ctype == b'IEND':
+                    break
+            width, height, bit_depth, color_type, _, _, _ = ihdr
+            self.assertEqual((bit_depth, color_type), (8, 2))
+            data = zlib.decompress(idat)
+            stride = 1 + width * 3
+            return [tuple(data[y * stride + 1 + x * 3:y * stride + 1 + x * 3 + 3]) for y in range(height) for x in range(width)]
+
+        # 1. RGBA：透明像素 -> 纯白，不透明黑字 -> 纯黑，半透明黑 -> 灰白
+        rgba_url = make_png(3, 1, 6, [bytes([0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 128])])
+        flat_rgba = self.service.flatten_transparent_png_data_url(rgba_url)
+        self.assertNotEqual(flat_rgba, rgba_url)
+        px = decode_rgb_pixels(flat_rgba)
+        self.assertEqual(px[0], (255, 255, 255))
+        self.assertEqual(px[1], (0, 0, 0))
+        self.assertEqual(px[2], (127, 127, 127))
+
+        # 2. 不透明 RGBA 应原样返回不改动
+        opaque_url = make_png(2, 1, 6, [bytes([10, 20, 30, 255, 40, 50, 60, 255])])
+        self.assertEqual(self.service.flatten_transparent_png_data_url(opaque_url), opaque_url)
+
+        # 3. 索引色 + tRNS（常见公式图）
+        indexed_url = make_png(2, 1, 3, [bytes([0, 1])], plte=bytes([0, 0, 0, 0, 0, 0]), trns=bytes([0, 255]))
+        flat_indexed = self.service.flatten_transparent_png_data_url(indexed_url)
+        self.assertEqual(decode_rgb_pixels(flat_indexed), [(255, 255, 255), (0, 0, 0)])
+
+        # 4. build_multimodal_messages 会自动垫白底，但 build_answer_detail 保留原图
+        items = [{'url': rgba_url, 'marker': '[图片1]', 'label': '选项1', 'is_option': True}]
+        messages = self.service.build_multimodal_messages('看图 [图片1]', items)
+        sent_url = messages[1]['content'][1]['image_url']['url']
+        self.assertEqual(sent_url, flat_rgba)
+        detail = self.service.build_answer_detail('看图 [图片1]', [], items)
+        self.assertEqual(detail['images'], [rgba_url])
 
 
 if __name__ == '__main__':

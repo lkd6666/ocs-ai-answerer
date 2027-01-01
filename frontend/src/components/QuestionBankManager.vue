@@ -332,13 +332,35 @@
         </el-form-item>
 
         <div class="checkbox-list">
+          <el-checkbox v-model="settingsDraft.enable_strict_guards">启用硬约束守卫（拦截数字/型号/否定词/互斥术语变体）</el-checkbox>
+          <el-checkbox v-model="settingsDraft.normalize_latex">LaTeX 公式规范化（如 U_{d} → Ud、I_{T} → IT）</el-checkbox>
+          <el-checkbox v-model="settingsDraft.allow_unique_answer_relax">题干高置信（≥95%）且答案唯一存在时忽略干扰项差异</el-checkbox>
           <el-checkbox v-model="settingsDraft.ignore_case">忽略英文大小写</el-checkbox>
           <el-checkbox v-model="settingsDraft.ignore_punctuation">忽略常见标点符号（保留 + - = 等运算符）</el-checkbox>
           <el-checkbox v-model="settingsDraft.normalize_whitespace">忽略多余空格与换行</el-checkbox>
-          <el-checkbox v-model="settingsDraft.strip_option_prefixes">比较选项时忽略 A./B. 等前缀</el-checkbox>
+          <el-checkbox v-model="settingsDraft.strip_option_prefixes">比较选项时忽略 A./B. 等前缀与独立字母行</el-checkbox>
           <el-checkbox v-model="settingsDraft.skip_image_questions">含图片题目跳过题库，直接请求 AI</el-checkbox>
           <el-checkbox v-model="settingsDraft.log_hits">将题库命中结果写入答题记录</el-checkbox>
           <el-checkbox v-model="settingsDraft.allow_partial_multiple">多选题允许部分选项命中返回（不建议）</el-checkbox>
+        </div>
+
+        <div class="rag-settings">
+          <div class="mapping-title">RAG 题库辅助（未达直返阈值时）</div>
+          <el-form-item>
+            <el-switch v-model="settingsDraft.rag_enabled" active-text="注入相似参考题到 AI 提示词" inactive-text="关闭 RAG 辅助" />
+          </el-form-item>
+          <template v-if="settingsDraft.rag_enabled">
+            <el-form-item :label="`参考题最低相关度：${settingsDraft.rag_min_score}%`">
+              <div class="slider-row">
+                <el-slider v-model="settingsDraft.rag_min_score" :min="0" :max="100" :step="1" />
+                <el-input-number v-model="settingsDraft.rag_min_score" :min="0" :max="100" :step="1"
+                  size="small" controls-position="right" style="width: 88px" />
+              </div>
+            </el-form-item>
+            <el-form-item label="最多注入参考题数">
+              <el-input-number v-model="settingsDraft.rag_top_k" :min="1" :max="5" :step="1" />
+            </el-form-item>
+          </template>
         </div>
       </el-form>
       <template #footer>
@@ -455,9 +477,14 @@
                   题目 {{ cand.question_score }}% / ≥{{ cand.question_threshold }}%
                 </el-tag>
                 <el-tag v-if="cand.option_score !== null" size="small"
-                  :type="cand.option_score >= cand.option_threshold ? 'success' : 'danger'">
+                  :type="cand.option_score >= cand.option_threshold ? 'success' : 'warning'">
                   选项 {{ cand.option_score }}% / ≥{{ cand.option_threshold }}%
                 </el-tag>
+                <el-tag v-if="cand.tfidf_score != null" size="small" type="info">
+                  TF-IDF {{ cand.tfidf_score }}%
+                </el-tag>
+                <el-tag v-if="cand.guard_ok === false" size="small" type="danger">守卫拦截</el-tag>
+                <el-tag v-if="cand.match_mode === 'unique_answer_relax'" size="small" type="warning">唯一答案放宽</el-tag>
                 <el-tag size="small" :type="cand.passed ? 'success' : 'info'">
                   {{ cand.passed ? '通过' : '未通过' }}
                 </el-tag>
@@ -472,6 +499,22 @@
               </template>
             </p>
             <p v-if="!cand.passed && cand.reject_reason" class="reject-reason">{{ cand.reject_reason }}</p>
+          </article>
+        </div>
+
+        <div v-if="!testResult.matched && testResult.rag_references?.length" class="candidate-list">
+          <div class="mapping-title">将注入 AI 的 RAG 参考题（{{ testResult.rag_references.length }} 条）</div>
+          <article v-for="ref in testResult.rag_references" :key="'rag-' + ref.entry_id" class="candidate-card">
+            <div class="candidate-head">
+              <strong>{{ ref.bank_name }}</strong>
+              <div class="candidate-tags">
+                <el-tag size="small" type="warning">相关度 {{ ref.score }}%</el-tag>
+                <el-tag v-if="ref.guard_warning" size="small" type="danger">{{ ref.guard_warning }}</el-tag>
+              </div>
+            </div>
+            <p class="candidate-q">{{ ref.question }}</p>
+            <p v-if="ref.options?.length" class="cell-sub">选项：{{ ref.options.join(' | ') }}</p>
+            <p class="cell-sub">参考答案：<code>{{ ref.answer_text }}</code></p>
           </article>
         </div>
       </div>
@@ -507,11 +550,17 @@ const settings = reactive({
   ignore_case: true,
   ignore_punctuation: true,
   normalize_whitespace: true,
+  normalize_latex: true,
   strip_option_prefixes: true,
+  enable_strict_guards: true,
+  allow_unique_answer_relax: true,
   answer_mode: 'match_options',
   skip_image_questions: true,
   allow_partial_multiple: false,
   log_hits: true,
+  rag_enabled: true,
+  rag_min_score: 40,
+  rag_top_k: 3,
 })
 
 const policySummary = computed(() => {
@@ -1057,6 +1106,7 @@ onMounted(loadBanks)
 .slider-row { display: flex; align-items: center; gap: 14px; width: 100%; }
 .slider-row .el-slider { flex: 1; }
 .checkbox-list { display: grid; justify-items: start; gap: 4px; }
+.rag-settings { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
 .warning-hint { color: var(--status-warning-ink); }
 
 .test-result { margin-top: 16px; display: grid; gap: 12px; }

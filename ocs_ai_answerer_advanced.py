@@ -26,7 +26,7 @@ OCS脚本智能答题API - 多模型支持版本
     - CSV: 答题记录持久化
 
 作者：开源项目
-版本：v3.3.0
+版本：v3.3.1
 许可：MIT License
 """
 
@@ -45,7 +45,9 @@ import logging
 import math
 import mimetypes
 import sqlite3
+import struct
 import tempfile
+import zlib
 from contextlib import closing
 from datetime import datetime, timedelta
 from functools import wraps
@@ -65,6 +67,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from question_bank import (
     DEFAULT_QUESTION_BANK_FILE,
     QUESTION_TYPE_LABELS as BANK_QUESTION_TYPE_LABELS,
+    STANDALONE_OPTION_LABEL_PATTERN,
     QuestionBankManager,
     parse_question_bank_file,
 )
@@ -192,7 +195,7 @@ HTTP_NOT_FOUND = 404
 HTTP_TOO_MANY_REQUESTS = 429
 HTTP_SERVER_ERROR = 500
 HTTP_SERVICE_UNAVAILABLE = 503
-SERVICE_VERSION = '3.3.0'
+SERVICE_VERSION = '3.3.1'
 
 # CSV文件列名（用于确保一致性）
 CSV_HEADERS = [
@@ -1922,6 +1925,246 @@ def collect_question_images(question, options, images, suggestion_title, suggest
     return prompt_question, prompt_options, items
 
 
+PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
+MAX_PNG_FLATTEN_BYTES = 8 * 1024 * 1024
+MAX_PNG_FLATTEN_PIXELS = 16_000_000
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xffffffff
+    return struct.pack('>I', len(data)) + chunk_type + data + struct.pack('>I', crc)
+
+
+def _unfilter_png_scanlines(raw: bytes, width: int, height: int, bpp: int) -> bytearray:
+    stride = width * bpp
+    out = bytearray(height * stride)
+    pos = 0
+    for y in range(height):
+        filter_type = raw[pos]
+        pos += 1
+        row_start = y * stride
+        prev_start = row_start - stride
+        if filter_type == 0:
+            out[row_start:row_start + stride] = raw[pos:pos + stride]
+        elif filter_type == 1:
+            for x in range(stride):
+                left = out[row_start + x - bpp] if x >= bpp else 0
+                out[row_start + x] = (raw[pos + x] + left) & 0xff
+        elif filter_type == 2:
+            for x in range(stride):
+                up = out[prev_start + x] if y > 0 else 0
+                out[row_start + x] = (raw[pos + x] + up) & 0xff
+        elif filter_type == 3:
+            for x in range(stride):
+                left = out[row_start + x - bpp] if x >= bpp else 0
+                up = out[prev_start + x] if y > 0 else 0
+                out[row_start + x] = (raw[pos + x] + ((left + up) >> 1)) & 0xff
+        elif filter_type == 4:
+            for x in range(stride):
+                left = out[row_start + x - bpp] if x >= bpp else 0
+                up = out[prev_start + x] if y > 0 else 0
+                up_left = out[prev_start + x - bpp] if (y > 0 and x >= bpp) else 0
+                out[row_start + x] = (raw[pos + x] + _paeth_predictor(left, up, up_left)) & 0xff
+        else:
+            raise ValueError(f'unsupported PNG filter: {filter_type}')
+        pos += stride
+    return out
+
+
+def flatten_transparent_png_data_url(source: str) -> str:
+    """将实际含有透明像素的 PNG Data URL 合成到纯白背景，便于视觉模型清晰识别黑字公式图。"""
+    if not isinstance(source, str) or not source.startswith('data:image/png;base64,'):
+        return source
+    _, _, encoded = source.partition(',')
+    if not encoded:
+        return source
+    try:
+        data = base64.b64decode(encoded, validate=True)
+        if not data.startswith(PNG_SIGNATURE) or len(data) > MAX_PNG_FLATTEN_BYTES:
+            return source
+
+        pos = 8
+        ihdr = None
+        plte = b''
+        trns = b''
+        idat_parts = []
+        while pos + 8 <= len(data):
+            length, chunk_type = struct.unpack('>I4s', data[pos:pos + 8])
+            pos += 8
+            if pos + length + 4 > len(data):
+                return source
+            chunk_data = data[pos:pos + length]
+            pos += length + 4
+            if chunk_type == b'IHDR' and length == 13:
+                ihdr = struct.unpack('>IIBBBBB', chunk_data)
+            elif chunk_type == b'PLTE':
+                plte = chunk_data
+            elif chunk_type == b'tRNS':
+                trns = chunk_data
+            elif chunk_type == b'IDAT':
+                idat_parts.append(chunk_data)
+            elif chunk_type == b'IEND':
+                break
+
+        if not ihdr or not idat_parts:
+            return source
+        width, height, bit_depth, color_type, compression, filter_method, interlace = ihdr
+        if (
+            width <= 0 or height <= 0 or width * height > MAX_PNG_FLATTEN_PIXELS
+            or bit_depth != 8 or compression != 0 or filter_method != 0 or interlace != 0
+        ):
+            return source
+
+        if color_type == 6:
+            bpp = 4
+        elif color_type == 4:
+            bpp = 2
+        elif color_type == 3:
+            if not plte or not trns or not any(alpha < 255 for alpha in trns):
+                return source
+            bpp = 1
+        elif color_type == 2:
+            if len(trns) < 6:
+                return source
+            bpp = 3
+        elif color_type == 0:
+            if len(trns) < 2:
+                return source
+            bpp = 1
+        else:
+            return source
+
+        expected_len = height * (1 + width * bpp)
+        decompressor = zlib.decompressobj()
+        raw = decompressor.decompress(b''.join(idat_parts), max_length=expected_len + 1)
+        if len(raw) != expected_len or decompressor.unconsumed_tail:
+            return source
+
+        pixels = _unfilter_png_scanlines(raw, width, height, bpp)
+        out_rows = bytearray(height * (1 + width * 3))
+        has_transparency = False
+
+        if color_type == 6:
+            for y in range(height):
+                src_i = y * width * 4
+                dst_i = y * (1 + width * 3) + 1
+                for _ in range(width):
+                    r, g, b, a = pixels[src_i], pixels[src_i + 1], pixels[src_i + 2], pixels[src_i + 3]
+                    if a == 255:
+                        out_rows[dst_i], out_rows[dst_i + 1], out_rows[dst_i + 2] = r, g, b
+                    elif a == 0:
+                        has_transparency = True
+                        out_rows[dst_i], out_rows[dst_i + 1], out_rows[dst_i + 2] = 255, 255, 255
+                    else:
+                        has_transparency = True
+                        inv = 255 - a
+                        out_rows[dst_i] = (r * a + 255 * inv + 127) // 255
+                        out_rows[dst_i + 1] = (g * a + 255 * inv + 127) // 255
+                        out_rows[dst_i + 2] = (b * a + 255 * inv + 127) // 255
+                    src_i += 4
+                    dst_i += 3
+        elif color_type == 4:
+            for y in range(height):
+                src_i = y * width * 2
+                dst_i = y * (1 + width * 3) + 1
+                for _ in range(width):
+                    gray, a = pixels[src_i], pixels[src_i + 1]
+                    if a == 255:
+                        v = gray
+                    elif a == 0:
+                        has_transparency = True
+                        v = 255
+                    else:
+                        has_transparency = True
+                        v = (gray * a + 255 * (255 - a) + 127) // 255
+                    out_rows[dst_i], out_rows[dst_i + 1], out_rows[dst_i + 2] = v, v, v
+                    src_i += 2
+                    dst_i += 3
+        elif color_type == 3:
+            palette_len = len(plte) // 3
+            palette_rgb = []
+            for idx in range(palette_len):
+                r, g, b = plte[idx * 3], plte[idx * 3 + 1], plte[idx * 3 + 2]
+                a = trns[idx] if idx < len(trns) else 255
+                if a == 255:
+                    palette_rgb.append((r, g, b, False))
+                elif a == 0:
+                    palette_rgb.append((255, 255, 255, True))
+                else:
+                    inv = 255 - a
+                    palette_rgb.append((
+                        (r * a + 255 * inv + 127) // 255,
+                        (g * a + 255 * inv + 127) // 255,
+                        (b * a + 255 * inv + 127) // 255,
+                        True,
+                    ))
+            for y in range(height):
+                src_i = y * width
+                dst_i = y * (1 + width * 3) + 1
+                for _ in range(width):
+                    idx = pixels[src_i]
+                    if idx >= palette_len:
+                        return source
+                    r, g, b, is_trans = palette_rgb[idx]
+                    if is_trans:
+                        has_transparency = True
+                    out_rows[dst_i], out_rows[dst_i + 1], out_rows[dst_i + 2] = r, g, b
+                    src_i += 1
+                    dst_i += 3
+        elif color_type == 2:
+            tr, tg, tb = struct.unpack('>HHH', trns[:6])
+            for y in range(height):
+                src_i = y * width * 3
+                dst_i = y * (1 + width * 3) + 1
+                for _ in range(width):
+                    r, g, b = pixels[src_i], pixels[src_i + 1], pixels[src_i + 2]
+                    if r == tr and g == tg and b == tb:
+                        has_transparency = True
+                        out_rows[dst_i], out_rows[dst_i + 1], out_rows[dst_i + 2] = 255, 255, 255
+                    else:
+                        out_rows[dst_i], out_rows[dst_i + 1], out_rows[dst_i + 2] = r, g, b
+                    src_i += 3
+                    dst_i += 3
+        elif color_type == 0:
+            tgray = struct.unpack('>H', trns[:2])[0]
+            for y in range(height):
+                src_i = y * width
+                dst_i = y * (1 + width * 3) + 1
+                for _ in range(width):
+                    gray = pixels[src_i]
+                    if gray == tgray:
+                        has_transparency = True
+                        v = 255
+                    else:
+                        v = gray
+                    out_rows[dst_i], out_rows[dst_i + 1], out_rows[dst_i + 2] = v, v, v
+                    src_i += 1
+                    dst_i += 3
+
+        if not has_transparency:
+            return source
+
+        ihdr_out = struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0)
+        idat_out = zlib.compress(bytes(out_rows), level=6)
+        flattened = PNG_SIGNATURE + _png_chunk(b'IHDR', ihdr_out) + _png_chunk(b'IDAT', idat_out) + _png_chunk(b'IEND', b'')
+        return 'data:image/png;base64,' + base64.b64encode(flattened).decode('ascii')
+    except Exception:
+        logger.debug('透明 PNG 垫白底失败，保留原图发送', exc_info=True)
+        return source
+
+
 def build_multimodal_messages(prompt: str, image_items=None):
     """Build Chat Completions input from inline data or provider-readable URLs."""
     if not image_items:
@@ -1939,7 +2182,7 @@ def build_multimodal_messages(prompt: str, image_items=None):
             content.append({"type": "text", "text": text.strip()})
 
     def append_image(item):
-        content.append({"type": "image_url", "image_url": {"url": item["url"]}})
+        content.append({"type": "image_url", "image_url": {"url": flatten_transparent_png_data_url(item["url"])}})
 
     for kind, value in split_image_content(prompt, markers):
         if kind == 'image':
@@ -2747,6 +2990,32 @@ def save_to_csv(question: str, options: List[str], q_type: str, raw_answer: str,
         logger.warning(f"保存CSV记录失败: {str(e)}", exc_info=True)
 
 
+def append_rag_references(prompt: str, references: List[Dict[str, Any]]) -> str:
+    """将题库检索到的相似参考题追加到 AI Prompt，辅助核对概念与公式。"""
+    if not references:
+        return prompt
+    lines = [
+        '',
+        '---',
+        '以下是本地用户题库中检索到的相似参考题（仅供核对概念与公式；题干数值、正反表述或选项可能不同，请独立审题并重新计算，严禁盲目照抄）：',
+    ]
+    for idx, ref in enumerate(references, 1):
+        header = f"[参考{idx} | 相关度 {ref['score']:.1f}%"
+        if ref.get('guard_warning'):
+            header += f" | 注意：{ref['guard_warning']}"
+        header += ']'
+        lines.append(header)
+        lines.append(f"参考题目：{ref['question']}")
+        if ref.get('options'):
+            lines.append('参考选项：' + ' | '.join(ref['options']))
+        lines.append(f"参考答案：{ref['answer_text']}")
+        if ref.get('explanation'):
+            lines.append(f"参考解析：{ref['explanation']}")
+    lines.append('---')
+    lines.append('请严格按最上方题目要求，只输出当前题目的最终答案。')
+    return prompt + '\n' + '\n'.join(lines)
+
+
 @app.route('/api/answer', methods=['POST'])
 @require_auth(scope='answer')
 def answer_question():
@@ -2833,6 +3102,15 @@ def answer_question():
     if not isinstance(images, list) or not isinstance(suggestion_title, str) or not isinstance(suggestion_options, str):
         return jsonify(success=False, error='images 需要是数组，图片占位文本需要是字符串'), 400
 
+    # 过滤 OCS 按行拆分后残留的独立选项字母行（如 ['A.', '...', 'B.', '...']），同步裁剪 suggestion_options
+    if options:
+        kept_indexes = [idx for idx, opt in enumerate(options) if opt and not STANDALONE_OPTION_LABEL_PATTERN.fullmatch(opt)]
+        if kept_indexes and len(kept_indexes) < len(options):
+            suggested_lines = [item.strip() for item in suggestion_options.splitlines()]
+            if len(suggested_lines) == len(options):
+                suggestion_options = '\n'.join(suggested_lines[idx] for idx in kept_indexes)
+            options = [options[idx] for idx in kept_indexes]
+
     try:
         prompt_question, prompt_options, image_items = collect_question_images(
             question, options, images, suggestion_title, suggestion_options,
@@ -2880,6 +3158,9 @@ def answer_question():
                 score_detail += f"，选项相似度 {o_score:.1f}%（阈值 ≥ {o_threshold:g}%）"
                 tag_score += f" · 选项 {o_score:.0f}%"
                 tag_title += f"，选项 ≥ {o_threshold:g}%"
+            if match.get('match_mode') == 'unique_answer_relax':
+                score_detail += "（题干高置信且答案唯一命中，已忽略干扰项差异）"
+                tag_title += "（高置信唯一答案放宽）"
             note = f"命中用户题库「{bank_name}」：{score_detail}"
             if match.get('explanation'):
                 note += f"\n解析：{match['explanation']}"
@@ -2981,10 +3262,34 @@ def answer_question():
                 "question_score": best_candidate['question_score'],
                 "option_score": best_candidate['option_score'],
                 "reject_reason": best_candidate['reject_reason'],
+                "guard_ok": best_candidate.get('guard_ok', True),
             } if best_candidate else None,
         })
 
         prompt = PromptBuilder.build_prompt(prompt_question, prompt_options, q_type, use_option_labels=use_option_labels)
+
+        # 未达直返阈值时，检索相似题库参考题注入 AI Prompt（RAG 辅助）
+        rag_references = question_bank_manager.find_rag_references(
+            question=question,
+            options=options,
+            q_type=q_type,
+            has_images=bool(image_items),
+        )
+        if rag_references:
+            prompt = append_rag_references(prompt, rag_references)
+            logger.info("已为 [%s] 注入 %s 条题库 RAG 参考题", request_id, len(rag_references))
+            write_request_trace("question_bank_rag", request_id, {
+                "count": len(rag_references),
+                "references": [
+                    {
+                        "entry_id": ref['entry_id'],
+                        "bank_name": ref['bank_name'],
+                        "score": ref['score'],
+                        "guard_warning": ref.get('guard_warning', ''),
+                    }
+                    for ref in rag_references
+                ],
+            })
 
         # 确定是否启用思考模式
         force_reasoning = False
@@ -3141,6 +3446,12 @@ def answer_question():
         # 普通模式：不添加标签，OCS脚本会自动添加"AI"标签（蓝色）
         
         # 模型标签
+        if rag_references:
+            tags.append({
+                "text": f"题库参考 {len(rag_references)}",
+                "title": "已将相似题库参考题注入 AI 提示词辅助核对",
+                "color": "yellow",
+            })
         if custom_model_id:
             model = custom_model_manager.get_model(custom_model_id) or {}
             tags.append({
@@ -3190,6 +3501,17 @@ def answer_question():
             "success": True,
             "source": "ai",
             "bank_hit": False,
+            "rag_count": len(rag_references),
+            "rag_references": [
+                {
+                    "bank_name": ref['bank_name'],
+                    "score": ref['score'],
+                    "question": ref['question'],
+                    "answer_text": ref['answer_text'],
+                    "guard_warning": ref.get('guard_warning', ''),
+                }
+                for ref in rag_references
+            ],
             "question": question,
             "answer": processed_answer,
             "ocs_answer": ocs_answer,
@@ -4733,7 +5055,15 @@ def test_question_bank_match():
             override_settings=override_settings,
             top_k=5,
         )
-        return jsonify(success=True, **result)
+        rag_references = [] if result.get('matched') else question_bank_manager.find_rag_references(
+            question=question.strip(),
+            options=options,
+            q_type=q_type,
+            has_images=bool(payload.get('has_images', False)),
+            bank_id=bank_id,
+            ignore_enabled=True,
+        )
+        return jsonify(success=True, rag_references=rag_references, **result)
     except ValueError as exc:
         return jsonify(error=str(exc)), 400
 

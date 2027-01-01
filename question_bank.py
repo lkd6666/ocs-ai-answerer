@@ -51,17 +51,24 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     'ignore_case': True,
     'ignore_punctuation': True,
     'normalize_whitespace': True,
+    'normalize_latex': True,
     'strip_option_prefixes': True,
+    'enable_strict_guards': True,
+    'allow_unique_answer_relax': True,
     'answer_mode': 'match_options',  # match_options | direct
     'skip_image_questions': True,
     'allow_partial_multiple': False,
     'log_hits': True,
+    'rag_enabled': True,
+    'rag_min_score': 40.0,
+    'rag_top_k': 3,
 }
 
 NORMALIZATION_SETTING_KEYS = (
     'ignore_case',
     'ignore_punctuation',
     'normalize_whitespace',
+    'normalize_latex',
     'strip_option_prefixes',
 )
 
@@ -107,6 +114,74 @@ LEADING_QUESTION_NO_PATTERN = re.compile(
     r'^\s*(?:第\s*\d{1,5}\s*题[：:、.\s]*|\d{1,4}\s*[、．]\s*|\d{1,4}\s*\.\s+(?![\d=]))'
 )
 OPTION_PREFIX_PATTERN = re.compile(r'^\s*(?:[\(（]\s*[A-Za-z]\s*[\)）]|[A-Za-z]\s*[.、．:：)）])\s*')
+STANDALONE_OPTION_LABEL_PATTERN = re.compile(r'^\s*(?:[\(（]\s*[A-Za-z]\s*[\)）]|[A-Za-z]\s*[.、．:：)）])\s*$')
+PARENTHETICAL_NOTE_PATTERN = re.compile(r'[\(（][^()（）]{2,40}[\)）]')
+EMPTY_BLANK_PATTERN = re.compile(r'(?:[\(（]\s*[\)）]|_{2,})')
+NUMBER_TOKEN_PATTERN = re.compile(r'\d+(?:\.\d+)?')
+ASCII_WORD_PATTERN = re.compile(r'[a-z0-9]+')
+IMAGE_PLACEHOLDER_PATTERN = re.compile(r'\[图片\s*[:：]\s*https?://[^\]]+\]', re.IGNORECASE)
+BOILERPLATE_STOP_PATTERN = re.compile(
+    r'(?:下列关于|以下关于|下列说法正确的是|以下说法正确的是|下列说法不正确的是|以下说法不正确的是|'
+    r'下列说法错误的是|以下说法错误的是|下面说法正确的是|下面说法错误的是|下列哪个|以下哪个|'
+    r'哪项正确|哪项错误|请选择|下列属于|以下属于)'
+)
+
+LATEX_SYMBOLS = (
+    ('\\alpha', 'α'), ('\\beta', 'β'), ('\\gamma', 'γ'), ('\\delta', 'δ'),
+    ('\\theta', 'θ'), ('\\omega', 'ω'), ('\\Omega', 'Ω'), ('\\pi', 'π'),
+    ('\\mu', 'μ'), ('\\varphi', 'φ'), ('\\phi', 'φ'), ('\\lambda', 'λ'),
+    ('\\times', '×'), ('\\div', '÷'), ('\\cdot', '·'), ('\\pm', '±'),
+    ('\\leq', '≤'), ('\\le', '≤'), ('\\geq', '≥'), ('\\ge', '≥'),
+    ('\\neq', '≠'), ('\\ne', '≠'), ('\\approx', '≈'), ('\\infty', '∞'),
+    ('\\degree', '°'), ('^\\circ', '°'),
+)
+LATEX_WRAPPER_PATTERN = re.compile(r'\\(?:text|mathrm|mathbf|mathit|operatorname)\s*\{([^{}]*)\}')
+LATEX_SQRT_PATTERN = re.compile(r'\\sqrt\s*\{([^{}]*)\}')
+LATEX_SUB_PATTERN = re.compile(r'_\s*\{([^{}]*)\}')
+LATEX_SUP_PATTERN = re.compile(r'\^\s*\{([^{}]*)\}')
+
+NEGATIVE_INTENT_MARKERS = (
+    '不正确', '不属于', '不包括', '不包含', '不是', '不能', '不会', '不可',
+    '不可能', '不存在', '不对', '无关', '错误', '错的', '未', '禁止', '不接',
+    '不导通', '没有', '无法',
+)
+
+ANTONYM_TERM_PAIRS: Tuple[Tuple[str, str], ...] = (
+    ('单相', '三相'),
+    ('单极性', '双极性'),
+    ('半波', '全波'),
+    ('半桥', '全桥'),
+    ('半控', '全控'),
+    ('升压', '降压'),
+    ('有源', '无源'),
+    ('阻性', '感性'),
+    ('电阻性', '电感性'),
+    ('电压型', '电流型'),
+    ('最大值', '最小值'),
+    ('最大', '最小'),
+    ('超前', '滞后'),
+    ('增大', '减小'),
+    ('升高', '降低'),
+    ('上升', '下降'),
+    ('加快', '减慢'),
+    ('导通', '关断'),
+    ('串联', '并联'),
+    ('整流', '逆变'),
+    ('连续', '断续'),
+    ('正极', '负极'),
+    ('阳极', '阴极'),
+    ('正向', '反向'),
+    ('输入', '输出'),
+    ('交流', '直流'),
+    ('大于', '小于'),
+    ('高于', '低于'),
+    ('之前', '之后'),
+    ('之前', '以后'),
+    ('正确', '错误'),
+    ('相同', '相反'),
+    ('同相', '反相'),
+    ('共阴极', '共阳极'),
+)
 PURE_OPTION_LETTERS_PATTERN = re.compile(r'^[A-H](?:[\s#;,，、；/\\|]*[A-H])*$', re.IGNORECASE)
 INLINE_OPTIONS_PATTERN = re.compile(
     r'(?:^|\s)([A-H])[.、．:：)）]\s*', re.IGNORECASE
@@ -182,6 +257,168 @@ def _strip_html(text: str) -> str:
     return HTML_TAG_PATTERN.sub('', text)
 
 
+def _drop_standalone_option_labels(options: Sequence[str], settings: Dict[str, Any]) -> List[str]:
+    """过滤 OCS 按行拆分后残留的独立选项字母行（如 ['A.', '北京', 'B.', '上海']）。"""
+    cleaned = [str(opt).strip() for opt in (options or []) if str(opt).strip()]
+    if not settings.get('strip_option_prefixes', True) or len(cleaned) < 2:
+        return cleaned
+    filtered = [opt for opt in cleaned if not STANDALONE_OPTION_LABEL_PATTERN.fullmatch(opt)]
+    return filtered if filtered else cleaned
+
+
+def _normalize_latex(text: str) -> str:
+    value = text
+    if '\\' not in value and '_{' not in value and '^{' not in value and '$' not in value:
+        return value
+    value = value.replace('$', '')
+    for src, dst in LATEX_SYMBOLS:
+        value = value.replace(src, dst)
+    for _ in range(3):
+        updated = LATEX_WRAPPER_PATTERN.sub(r'\1', value)
+        updated = LATEX_SQRT_PATTERN.sub(r'√\1', updated)
+        updated = LATEX_SUB_PATTERN.sub(r'\1', updated)
+        updated = LATEX_SUP_PATTERN.sub(r'^\1', updated)
+        if updated == value:
+            break
+        value = updated
+    value = value.replace('{', '').replace('}', '')
+    return value
+
+
+def _strip_parenthetical_notes(text: str) -> str:
+    """移除非空括号注释（如“（脉冲宽度调制）”），保留核心题干用于辅助比对。"""
+    cleaned = unicodedata.normalize('NFKC', _strip_html(str(text or '')))
+    cleaned = LEADING_TYPE_TAG_PATTERN.sub('', cleaned)
+    cleaned = LEADING_QUESTION_NO_PATTERN.sub('', cleaned)
+    stripped = PARENTHETICAL_NOTE_PATTERN.sub('', cleaned).strip()
+    return stripped if stripped else cleaned
+
+
+def _extract_numeric_tokens(text: str) -> Counter:
+    nums: List[str] = []
+    for raw in NUMBER_TOKEN_PATTERN.findall(text):
+        try:
+            val = float(raw)
+            if math.isfinite(val):
+                nums.append(str(int(val)) if val.is_integer() else f'{val:g}')
+                continue
+        except ValueError:
+            pass
+        nums.append(raw)
+    return Counter(nums)
+
+
+def _check_critical_mismatch(
+    query_raw: str,
+    query_norm: str,
+    bank_raw: str,
+    bank_norm: str,
+) -> Tuple[bool, str]:
+    """硬约束守卫：拦截改数字/型号、正反极性变化及成对专业限定词不一致的变体题。"""
+    # 1. 关键数值与型号数字守卫（先清理空括号/下划线及题号前缀）
+    q_clean = LEADING_QUESTION_NO_PATTERN.sub('', unicodedata.normalize('NFKC', _strip_html(query_raw)))
+    b_clean = LEADING_QUESTION_NO_PATTERN.sub('', unicodedata.normalize('NFKC', _strip_html(bank_raw)))
+    q_nums = _extract_numeric_tokens(_normalize_latex(q_clean))
+    b_nums = _extract_numeric_tokens(_normalize_latex(b_clean))
+    if q_nums != b_nums:
+        q_desc = '/'.join(sorted(q_nums.elements())) or '无'
+        b_desc = '/'.join(sorted(b_nums.elements())) or '无'
+        return False, f'关键数值/型号不一致（当前 {q_desc} vs 题库 {b_desc}）'
+
+    # 2. 否定词与极性守卫
+    if query_norm.count('不') != bank_norm.count('不'):
+        return False, '否定词「不」数量不一致，避免极性反转误命中'
+    for marker in ('不正确', '错误', '不属于', '不包括', '无关', '非'):
+        if (marker in query_norm) != (marker in bank_norm):
+            return False, f'关键极性词「{marker}」不一致'
+
+    # 3. 成对互斥限定词守卫（仅当一侧只含 A 而另一侧只含 B 时拦截）
+    for left, right in ANTONYM_TERM_PAIRS:
+        left_cf = left.casefold()
+        right_cf = right.casefold()
+        q_has_l, q_has_r = left_cf in query_norm, right_cf in query_norm
+        b_has_l, b_has_r = left_cf in bank_norm, right_cf in bank_norm
+        if (q_has_l and not q_has_r and b_has_r and not b_has_l):
+            return False, f'关键限定词不一致（当前「{left}」vs 题库「{right}」）'
+        if (q_has_r and not q_has_l and b_has_l and not b_has_r):
+            return False, f'关键限定词不一致（当前「{right}」vs 题库「{left}」）'
+
+    return True, ''
+
+
+def _tokenize_for_tfidf(norm_text: str) -> Counter:
+    """面向中英文工科题干的轻量分词：中文 2-gram + 英文/数字词元，自动弱化常见提问模板词。"""
+    if not norm_text:
+        return Counter()
+    stripped = BOILERPLATE_STOP_PATTERN.sub('', norm_text)
+    if len(stripped) < 2:
+        stripped = norm_text
+    tokens: List[str] = []
+    compact = stripped.replace(' ', '')
+    if len(compact) == 1:
+        tokens.append(compact)
+    else:
+        for i in range(len(compact) - 1):
+            bg = compact[i:i + 2]
+            if not bg.isspace():
+                tokens.append(bg)
+    for word in ASCII_WORD_PATTERN.findall(stripped):
+        if len(word) >= 2:
+            tokens.append('w:' + word)
+    return Counter(tokens)
+
+
+def _tfidf_vector_and_norm(counter: Counter, idf: Dict[str, float]) -> Tuple[Dict[str, float], float]:
+    vec: Dict[str, float] = {}
+    sq_sum = 0.0
+    for tok, cnt in counter.items():
+        w = (1.0 + math.log(cnt)) * idf.get(tok, 1.0)
+        vec[tok] = w
+        sq_sum += w * w
+    return vec, math.sqrt(sq_sum)
+
+
+def _cosine_similarity_sparse(
+    vec_a: Dict[str, float],
+    norm_a: float,
+    vec_b: Dict[str, float],
+    norm_b: float,
+) -> float:
+    if not vec_a or not vec_b or norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    if len(vec_a) > len(vec_b):
+        vec_a, vec_b = vec_b, vec_a
+    dot = 0.0
+    for tok, wa in vec_a.items():
+        wb = vec_b.get(tok)
+        if wb is not None:
+            dot += wa * wb
+    return max(0.0, min(100.0, (dot / (norm_a * norm_b)) * 100.0))
+
+
+def _translate_bank_answer_text(entry: Dict[str, Any]) -> str:
+    """将题库字母答案（如 B / BCD）还原为可读选项文本，便于 RAG 注入 AI。"""
+    bank_answer = str(entry.get('answer') or '').strip()
+    bank_options: List[str] = entry.get('options') or []
+    q_type = entry.get('q_type', 'unknown')
+    if not bank_answer or not bank_options or q_type == 'completion':
+        return bank_answer
+    if q_type == 'single':
+        if not any(bank_answer.strip().casefold() == str(opt).strip().casefold() for opt in bank_options):
+            idxs = _extract_option_label_indexes(bank_answer, len(bank_options))
+            if len(idxs) == 1:
+                return bank_options[idxs[0]]
+    elif q_type == 'multiple':
+        idxs = _extract_option_label_indexes(bank_answer, len(bank_options))
+        if idxs:
+            return ' # '.join(bank_options[i] for i in idxs)
+    elif q_type == 'judgement':
+        idxs = _extract_option_label_indexes(bank_answer, len(bank_options))
+        if len(idxs) == 1:
+            return bank_options[idxs[0]]
+    return bank_answer
+
+
 def normalize_text(
     text: Any,
     settings: Optional[Dict[str, Any]] = None,
@@ -194,6 +431,9 @@ def normalize_text(
     if not value:
         return ''
 
+    if cfg.get('normalize_latex', True):
+        value = _normalize_latex(value)
+
     if is_option:
         if cfg.get('strip_option_prefixes', True):
             stripped = OPTION_PREFIX_PATTERN.sub('', value, count=1).strip()
@@ -201,7 +441,8 @@ def normalize_text(
                 value = stripped
     else:
         value = LEADING_TYPE_TAG_PATTERN.sub('', value)
-        value = LEADING_QUESTION_NO_PATTERN.sub('', value).strip()
+        value = LEADING_QUESTION_NO_PATTERN.sub('', value)
+        value = EMPTY_BLANK_PATTERN.sub('', value).strip()
 
     if cfg.get('ignore_case', True):
         value = value.casefold()
@@ -1059,7 +1300,9 @@ def _validate_settings(updates: Dict[str, Any], current: Dict[str, Any]) -> Dict
     merged = dict(current)
     for key in (
         'enabled', 'ignore_case', 'ignore_punctuation', 'normalize_whitespace',
-        'strip_option_prefixes', 'skip_image_questions', 'allow_partial_multiple', 'log_hits',
+        'normalize_latex', 'strip_option_prefixes', 'enable_strict_guards',
+        'allow_unique_answer_relax', 'skip_image_questions', 'allow_partial_multiple',
+        'log_hits', 'rag_enabled',
     ):
         if key in updates:
             val = updates[key]
@@ -1070,7 +1313,7 @@ def _validate_settings(updates: Dict[str, Any], current: Dict[str, Any]) -> Dict
             else:
                 raise ValueError(f'{key} 必须是布尔值。')
 
-    for key in ('question_match_threshold', 'option_match_threshold'):
+    for key in ('question_match_threshold', 'option_match_threshold', 'rag_min_score'):
         if key in updates:
             try:
                 num = float(updates[key])
@@ -1079,6 +1322,15 @@ def _validate_settings(updates: Dict[str, Any], current: Dict[str, Any]) -> Dict
             if not math.isfinite(num) or not (0.0 <= num <= 100.0):
                 raise ValueError(f'{key} 必须在 0 到 100 之间。')
             merged[key] = round(num, 2)
+
+    if 'rag_top_k' in updates:
+        try:
+            top_k = int(updates['rag_top_k'])
+        except (TypeError, ValueError) as exc:
+            raise ValueError('rag_top_k 必须是 1 到 5 之间的整数。') from exc
+        if not (1 <= top_k <= 5):
+            raise ValueError('rag_top_k 必须在 1 到 5 之间。')
+        merged['rag_top_k'] = top_k
 
     if 'match_logic' in updates:
         logic = str(updates['match_logic']).strip().lower()
@@ -1308,6 +1560,8 @@ class QuestionBankManager:
         self._cached_settings: Dict[str, Any] = dict(DEFAULT_SETTINGS)
         self._cached_entries: List[Dict[str, Any]] = []
         self._exact_index: Dict[str, List[Dict[str, Any]]] = {}
+        self._tfidf_idf: Dict[str, float] = {}
+        self._tfidf_inverted: Dict[str, List[int]] = {}
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -1396,6 +1650,7 @@ class QuestionBankManager:
 
         entries: List[Dict[str, Any]] = []
         exact_index: Dict[str, List[Dict[str, Any]]] = {}
+        doc_freq: Counter = Counter()
         for row in rows:
             try:
                 options = json.loads(row['options_json'])
@@ -1406,7 +1661,13 @@ class QuestionBankManager:
             q_norm = normalize_text(row['question'], settings, is_option=False)
             if not q_norm:
                 continue
+            q_core_norm = normalize_text(_strip_parenthetical_notes(row['question']), settings, is_option=False)
+            if len(q_core_norm) < 4:
+                q_core_norm = q_norm
             opts_norm = [normalize_text(opt, settings, is_option=True) for opt in options]
+            tfidf_counts = _tokenize_for_tfidf(q_norm)
+            for tok in tfidf_counts:
+                doc_freq[tok] += 1
             item = {
                 'id': row['id'],
                 'bank_id': row['bank_id'],
@@ -1416,8 +1677,12 @@ class QuestionBankManager:
                 'bank_o_threshold': row['bank_o_threshold'],
                 'question': row['question'],
                 'question_norm': q_norm,
+                'question_core_norm': q_core_norm,
                 'question_len': len(q_norm),
                 'question_counter': Counter(q_norm),
+                'tfidf_counts': tfidf_counts,
+                'tfidf_vec': {},
+                'tfidf_norm': 0.0,
                 'options': options,
                 'options_norm': opts_norm,
                 'answer': row['answer'],
@@ -1428,9 +1693,24 @@ class QuestionBankManager:
             entries.append(item)
             exact_index.setdefault(q_norm, []).append(item)
 
+        total_docs = len(entries)
+        tfidf_idf: Dict[str, float] = {
+            tok: (math.log((total_docs + 1.0) / (df + 1.0)) + 1.0)
+            for tok, df in doc_freq.items()
+        }
+        tfidf_inverted: Dict[str, List[int]] = {}
+        for idx, item in enumerate(entries):
+            vec, norm = _tfidf_vector_and_norm(item['tfidf_counts'], tfidf_idf)
+            item['tfidf_vec'] = vec
+            item['tfidf_norm'] = norm
+            for tok in vec:
+                tfidf_inverted.setdefault(tok, []).append(idx)
+
         self._cached_settings = settings
         self._cached_entries = entries
         self._exact_index = exact_index
+        self._tfidf_idf = tfidf_idf
+        self._tfidf_inverted = tfidf_inverted
         self._cache_dirty = False
 
     def get_settings(self) -> Dict[str, Any]:
@@ -1896,9 +2176,11 @@ class QuestionBankManager:
     def _evaluate_entry(
         self,
         entry: Dict[str, Any],
+        query_raw: str,
         q_norm: str,
-        q_len: int,
-        q_counter: Counter,
+        q_core_norm: str,
+        q_tfidf_vec: Dict[str, float],
+        q_tfidf_norm: float,
         query_options: Sequence[str],
         query_opt_norms: Sequence[str],
         q_type: str,
@@ -1917,11 +2199,31 @@ class QuestionBankManager:
             else (entry['bank_o_threshold'] if entry['bank_o_threshold'] is not None else settings['option_match_threshold'])
         )
         match_logic = settings.get('match_logic', 'and')
+        strict_guards = bool(settings.get('enable_strict_guards', True))
+        allow_relax = bool(settings.get('allow_unique_answer_relax', True))
 
         if q_score_override is not None:
+            seq_score = q_score_override
+            core_score = q_score_override
+            tfidf_score = q_score_override
             q_score = q_score_override
         else:
-            q_score = _sequence_similarity(q_norm, entry['question_norm'])
+            seq_score = _sequence_similarity(q_norm, entry['question_norm'])
+            core_score = _sequence_similarity(q_core_norm, entry['question_core_norm']) if (
+                q_core_norm != q_norm or entry['question_core_norm'] != entry['question_norm']
+            ) else seq_score
+            tfidf_score = _cosine_similarity_sparse(
+                q_tfidf_vec, q_tfidf_norm, entry['tfidf_vec'], entry['tfidf_norm'],
+            )
+            blended_score = 0.55 * seq_score + 0.45 * tfidf_score
+            q_score = max(seq_score, core_score, blended_score)
+
+        guard_ok = True
+        guard_reason = ''
+        if strict_guards:
+            guard_ok, guard_reason = _check_critical_mismatch(
+                query_raw, q_norm, entry['question'], entry['question_norm'],
+            )
 
         if match_logic == 'question_only':
             option_score: Optional[float] = None
@@ -1931,8 +2233,12 @@ class QuestionBankManager:
         else:
             option_score, bank_to_query = _match_options_score(query_opt_norms, entry['options_norm'])
 
+        match_mode = 'standard'
         reject_reason = ''
-        if match_logic == 'question_only':
+        if strict_guards and not guard_ok:
+            passed = False
+            reject_reason = f'硬约束拦截：{guard_reason}'
+        elif match_logic == 'question_only':
             passed = q_score >= q_threshold
             if not passed:
                 reject_reason = f'题目相似度 {q_score:.1f}% 低于阈值 {q_threshold:g}%'
@@ -1957,6 +2263,53 @@ class QuestionBankManager:
             else:
                 passed = True
 
+        # 干扰项放宽规则：题干高置信（>=95%）且硬约束通过，且题库答案文本在当前选项中唯一精确出现
+        if (
+            not passed and allow_relax and guard_ok and match_logic == 'and'
+            and option_score is not None and option_score < o_threshold
+            and max(seq_score, core_score) >= max(95.0, q_threshold)
+            and q_type in ('single',) and entry['options'] and query_options
+        ):
+            translated = _translate_bank_answer_text(entry)
+            trans_norm = normalize_text(translated, settings, is_option=True)
+            if (
+                translated and not IMAGE_PLACEHOLDER_PATTERN.search(translated)
+                and len(trans_norm) >= 2
+                and trans_norm not in (POSITIVE_JUDGEMENT_TOKENS | NEGATIVE_JUDGEMENT_TOKENS)
+            ):
+                exact_matches = [idx for idx, q_opt_norm in enumerate(query_opt_norms) if q_opt_norm == trans_norm]
+                if len(exact_matches) == 1:
+                    passed = True
+                    match_mode = 'unique_answer_relax'
+                    reject_reason = ''
+                    resolved_answer = query_options[exact_matches[0]]
+                    combined = (0.65 * q_score + 0.35 * option_score)
+                    return {
+                        'entry_id': entry['id'],
+                        'bank_id': entry['bank_id'],
+                        'bank_name': entry['bank_name'],
+                        'bank_priority': entry['bank_priority'],
+                        'question': entry['question'],
+                        'options': entry['options'],
+                        'q_type': entry['q_type'],
+                        'bank_answer': entry['answer'],
+                        'resolved_answer': resolved_answer,
+                        'explanation': entry['explanation'],
+                        'question_score': round(q_score, 2),
+                        'seq_score': round(seq_score, 2),
+                        'core_score': round(core_score, 2),
+                        'tfidf_score': round(tfidf_score, 2),
+                        'option_score': round(option_score, 2),
+                        'combined_score': round(combined, 2),
+                        'question_threshold': float(q_threshold),
+                        'option_threshold': float(o_threshold),
+                        'guard_ok': guard_ok,
+                        'guard_reason': guard_reason,
+                        'match_mode': match_mode,
+                        'passed': True,
+                        'reject_reason': '',
+                    }
+
         resolved_answer: Optional[str] = None
         if passed:
             resolved_answer, map_error = _resolve_bank_answer(
@@ -1979,10 +2332,16 @@ class QuestionBankManager:
             'resolved_answer': resolved_answer,
             'explanation': entry['explanation'],
             'question_score': round(q_score, 2),
+            'seq_score': round(seq_score, 2),
+            'core_score': round(core_score, 2),
+            'tfidf_score': round(tfidf_score, 2),
             'option_score': round(option_score, 2) if option_score is not None else None,
             'combined_score': round(combined, 2),
             'question_threshold': float(q_threshold),
             'option_threshold': float(o_threshold),
+            'guard_ok': guard_ok,
+            'guard_reason': guard_reason,
+            'match_mode': match_mode,
             'passed': passed,
             'reject_reason': reject_reason,
         }
@@ -2014,6 +2373,8 @@ class QuestionBankManager:
             settings = dict(self._cached_settings)
             entries = self._cached_entries
             exact_index = self._exact_index
+            tfidf_idf = self._tfidf_idf
+            tfidf_inverted = self._tfidf_inverted
 
         override_q_th: Optional[float] = None
         override_o_th: Optional[float] = None
@@ -2033,17 +2394,19 @@ class QuestionBankManager:
         if not entries:
             return {'matched': False, 'best_match': None, 'best_candidate': None, 'candidates': [], 'reason': '暂无启用的题库记录'}
 
-        query_options = [str(opt).strip() for opt in (options or []) if str(opt).strip()]
+        query_options = _drop_standalone_option_labels(options or [], settings)
         if q_type == 'completion':
             query_options = []
         q_norm = normalize_text(question, settings, is_option=False)
         if not q_norm:
             return {'matched': False, 'best_match': None, 'best_candidate': None, 'candidates': [], 'reason': '题目标准化后为空'}
 
-        q_len = len(q_norm)
-        q_counter = Counter(q_norm)
+        q_core_norm = normalize_text(_strip_parenthetical_notes(question), settings, is_option=False)
+        if len(q_core_norm) < 4:
+            q_core_norm = q_norm
+        q_tfidf_counts = _tokenize_for_tfidf(q_norm)
+        q_tfidf_vec, q_tfidf_norm = _tfidf_vector_and_norm(q_tfidf_counts, tfidf_idf)
         query_opt_norms = [normalize_text(opt, settings, is_option=True) for opt in query_options]
-        match_logic = settings.get('match_logic', 'and')
         collect_candidates = (not record_hit) or (top_k > 0)
 
         # 快速路径：检查所有题目文本完全一致的条目
@@ -2068,7 +2431,8 @@ class QuestionBankManager:
 
         for entry in exact_hits:
             res = self._evaluate_entry(
-                entry, q_norm, q_len, q_counter, query_options, query_opt_norms, q_type, settings,
+                entry, question, q_norm, q_core_norm, q_tfidf_vec, q_tfidf_norm,
+                query_options, query_opt_norms, q_type, settings,
                 override_q_threshold=override_q_th, override_o_threshold=override_o_th,
                 q_score_override=100.0,
             )
@@ -2089,8 +2453,16 @@ class QuestionBankManager:
                 'reason': '',
             }
 
-        # 扫描其余兼容条目（数学上界剪枝，保证零假阴性）
-        for entry in entries:
+        # 利用倒排索引收集至少共享 1 个 bigram/词元的候选；全库较小时也能完整覆盖
+        candidate_indices: set[int] = set()
+        for tok in q_tfidf_vec:
+            for idx in tfidf_inverted.get(tok, ()):
+                candidate_indices.add(idx)
+        if not candidate_indices and len(entries) <= 2000:
+            candidate_indices = set(range(len(entries)))
+
+        for idx in candidate_indices:
+            entry = entries[idx]
             if entry['id'] in exact_ids:
                 continue
             if bank_id is not None and entry['bank_id'] != bank_id:
@@ -2098,30 +2470,9 @@ class QuestionBankManager:
             if not _is_type_compatible(q_type, entry['q_type']):
                 continue
 
-            q_threshold = (
-                override_q_th if override_q_th is not None
-                else (entry['bank_q_threshold'] if entry['bank_q_threshold'] is not None else settings['question_match_threshold'])
-            )
-            # 在需要题目达标的模式且无需收集未达标候选时，使用严格数学上界跳过
-            if not collect_candidates and match_logic in ('and', 'question_only'):
-                b_len = entry['question_len']
-                denom = q_len + b_len
-                if denom == 0 or (2.0 * min(q_len, b_len) / denom) * 100.0 < q_threshold:
-                    continue
-                if _counter_upper_bound(q_len, q_counter, b_len, entry['question_counter']) < q_threshold:
-                    continue
-
-            # 若只取 top_k 且已有大量高分候选，对正式答题模式也按当前阈值剪枝
-            if record_hit and match_logic in ('and', 'question_only'):
-                b_len = entry['question_len']
-                denom = q_len + b_len
-                if denom == 0 or (2.0 * min(q_len, b_len) / denom) * 100.0 < q_threshold:
-                    continue
-                if _counter_upper_bound(q_len, q_counter, b_len, entry['question_counter']) < q_threshold:
-                    continue
-
             res = self._evaluate_entry(
-                entry, q_norm, q_len, q_counter, query_options, query_opt_norms, q_type, settings,
+                entry, question, q_norm, q_core_norm, q_tfidf_vec, q_tfidf_norm,
+                query_options, query_opt_norms, q_type, settings,
                 override_q_threshold=override_q_th, override_o_threshold=override_o_th,
             )
             consider(res)
@@ -2152,3 +2503,105 @@ class QuestionBankManager:
             'candidates': trimmed,
             'reason': reason,
         }
+
+    def find_rag_references(
+        self,
+        question: str,
+        options: Optional[Sequence[str]] = None,
+        q_type: str = 'unknown',
+        *,
+        has_images: bool = False,
+        bank_id: Optional[int] = None,
+        ignore_enabled: bool = False,
+        max_k: Optional[int] = None,
+        min_score: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        """检索可用于 AI Prompt 辅助的 Top-K 相似参考题（自动跳过不可用图片链接答案）。"""
+        with self._lock:
+            self._ensure_cache_unlocked()
+            settings = dict(self._cached_settings)
+            entries = self._cached_entries
+            tfidf_idf = self._tfidf_idf
+            tfidf_inverted = self._tfidf_inverted
+
+        if not ignore_enabled:
+            if not settings.get('enabled', True) or not settings.get('rag_enabled', True):
+                return []
+            if has_images and settings.get('skip_image_questions', True):
+                return []
+        if not entries:
+            return []
+
+        q_norm = normalize_text(question, settings, is_option=False)
+        if not q_norm:
+            return []
+        q_core_norm = normalize_text(_strip_parenthetical_notes(question), settings, is_option=False)
+        if len(q_core_norm) < 4:
+            q_core_norm = q_norm
+        q_tfidf_vec, q_tfidf_norm = _tfidf_vector_and_norm(_tokenize_for_tfidf(q_norm), tfidf_idf)
+        query_options = _drop_standalone_option_labels(options or [], settings)
+        query_opt_norms = [normalize_text(opt, settings, is_option=True) for opt in query_options]
+
+        effective_k = max(1, min(5, int(max_k if max_k is not None else settings.get('rag_top_k', 3))))
+        effective_min = float(min_score if min_score is not None else settings.get('rag_min_score', 40.0))
+
+        # 使用倒排索引召回共享词元的候选
+        candidate_indices: set[int] = set()
+        for tok in q_tfidf_vec:
+            for idx in tfidf_inverted.get(tok, ()):
+                candidate_indices.add(idx)
+
+        scored: List[Tuple[float, Dict[str, Any]]] = []
+        for idx in candidate_indices:
+            entry = entries[idx]
+            if bank_id is not None and entry['bank_id'] != bank_id:
+                continue
+            if not _is_type_compatible(q_type, entry['q_type']):
+                continue
+
+            # 跳过答案本身是不可解析图片 URL 的条目
+            answer_text = _translate_bank_answer_text(entry)
+            if not answer_text or IMAGE_PLACEHOLDER_PATTERN.search(answer_text):
+                continue
+
+            tfidf_score = _cosine_similarity_sparse(
+                q_tfidf_vec, q_tfidf_norm, entry['tfidf_vec'], entry['tfidf_norm'],
+            )
+            if tfidf_score < effective_min * 0.45:
+                continue
+            seq_score = _sequence_similarity(q_norm, entry['question_norm'])
+            core_score = _sequence_similarity(q_core_norm, entry['question_core_norm']) if (
+                q_core_norm != q_norm or entry['question_core_norm'] != entry['question_norm']
+            ) else seq_score
+            rag_score = 0.65 * tfidf_score + 0.35 * max(seq_score, core_score)
+
+            if query_opt_norms and entry['options_norm']:
+                opt_score, _ = _match_options_score(query_opt_norms, entry['options_norm'])
+                if opt_score is not None:
+                    rag_score = 0.85 * rag_score + 0.15 * opt_score
+
+            if rag_score < effective_min:
+                continue
+
+            guard_ok, guard_reason = _check_critical_mismatch(
+                question, q_norm, entry['question'], entry['question_norm'],
+            )
+            clean_opts = [opt for opt in entry['options'] if not IMAGE_PLACEHOLDER_PATTERN.search(str(opt))]
+            scored.append((rag_score, {
+                'entry_id': entry['id'],
+                'bank_id': entry['bank_id'],
+                'bank_name': entry['bank_name'],
+                'q_type': entry['q_type'],
+                'question': entry['question'],
+                'options': clean_opts,
+                'raw_answer': entry['answer'],
+                'answer_text': answer_text,
+                'explanation': entry['explanation'],
+                'score': round(rag_score, 1),
+                'tfidf_score': round(tfidf_score, 1),
+                'seq_score': round(max(seq_score, core_score), 1),
+                'guard_warning': '' if guard_ok else guard_reason,
+            }))
+
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [item for _, item in scored[:effective_k]]
